@@ -79,14 +79,14 @@ describe("audit fixes", () => {
     expect(config.agents.android.system).toContain("android_logcat");
   });
 
-  test("docs and installers report the stable MCP server count", () => {
+  test("installers distinguish MCP config from runtime connectivity", () => {
     const repoRoot = process.cwd();
     const read = (relativePath: string) => readFileSync(join(repoRoot, relativePath), "utf-8");
 
     expect(read("README.md")).toContain("6 MCP tools");
     expect(read("README.md")).not.toContain("9 MCP tools");
-    expect(read("install.ps1")).toContain("[OK] 6 MCP Tools");
-    expect(read("install.sh")).toContain("✅ 6 MCP Servers");
+    expect(read("install.ps1")).toContain("MCP runtime connectivity not checked");
+    expect(read("install.sh")).toContain("server startup and connections were not checked");
   });
 
   test("uninstall no longer advertises cache-wide or config-wide deletion behind force", () => {
@@ -106,9 +106,7 @@ describe("audit fixes", () => {
 
     expect(ps).toContain("[Console]::IsInputRedirected");
     expect(ps).toContain("Merge-LspToOpenCodeConfig");
-    expect(ps).toContain("Get-ChildItem $ConfigDir -Force");
-    expect(ps).toContain("while (Test-Path $backupDir)");
-    expect(sh).toContain("find \"$CONFIG_DIR\" -mindepth 1");
+    expect(ps).toContain("Copy-InstallConfigSnapshot $ConfigDir $backupDir $managed");
     expect(sh).toContain("while [ -e \"$backup_dir\" ]");
     expect(sh).toContain("merge_lsp_to_opencode_config");
   });
@@ -179,18 +177,12 @@ describe("audit fixes", () => {
     expect(commands).toContain("zigtools/zls");
   });
 
-  test("Bash installer falls back to GitHub tarball when git clone fails", () => {
+  test("Bash installer verifies the tagged commit and fails closed on clone failure", () => {
     const sh = readFileSync(join(process.cwd(), "install.sh"), "utf-8");
 
-    expect(sh).toContain("download_repo_tarball");
-    expect(sh).toContain("archive/refs/tags/v${VERSION}.tar.gz");
-    expect(sh).toContain("tar -xzf");
-    expect(sh).toContain("git clone --depth 1 --branch");
-    expect(sh).toContain('basename "$extracted"');
-    expect(sh).toContain('JCE-Opencode-Tools-*');
-    expect(sh).toContain('[ -f "$extracted/package.json" ] || return 1');
-    expect(sh).toContain('[ -f "$extracted/src/index.ts" ] || return 1');
-    expect(sh).toContain('[ -d "$extracted/config" ] || return 1');
+    expect(sh).not.toContain("download_repo_tarball");
+    expect(sh).toContain('git clone --depth 1 --branch "v${VERSION}" "$REPO_URL" "$release_dir" || error');
+    expect(sh).toContain('[ "$actual_sha" = "$release_sha" ] || error');
   });
 
   test("setup no longer prompts for raw API keys or writes api-keys.env", () => {
@@ -309,7 +301,7 @@ describe("audit fixes", () => {
     const postinstall = readFileSync(join(process.cwd(), "scripts", "postinstall.ts"), "utf-8");
 
     expect(source).toContain('bun run "${join(cliDir, "src", "index.ts")}" -- %*');
-    expect(ps).toContain('bun run `"$installDir\\src\\index.ts`" -- %*');
+    expect(ps).toContain('bun run `"$cmdPath`" -- %*');
     expect(postinstall).toContain('bun run "${join(configCliDir, "src", "index.ts")}" -- %*');
   });
 
@@ -320,7 +312,7 @@ describe("audit fixes", () => {
     expect(postinstall).toContain('const configCliDir = join(getConfigDir(), "cli")');
   });
 
-  test("Windows install and update remove stale npm opencode-jce shims", () => {
+  test("Windows install backs up stale npm shims before replacing them", () => {
     const source = readFileSync(join(process.cwd(), "src", "commands", "update.ts"), "utf-8");
     const ps = readFileSync(join(process.cwd(), "install.ps1"), "utf-8");
 
@@ -328,19 +320,19 @@ describe("audit fixes", () => {
     expect(source).toContain('"opencode-jce.ps1"');
     expect(source).toContain('"opencode-jce.cmd"');
     expect(ps).toContain('Join-Path $env:APPDATA "npm"');
-    expect(ps).toContain('Remove-Item (Join-Path $npmPath "opencode-jce.ps1")');
-    expect(ps).toContain('Remove-Item (Join-Path $npmPath "opencode-jce.cmd")');
+    expect(ps).toContain('(Join-Path $npmPath "opencode-jce.ps1")');
+    expect(ps).toContain('(Join-Path $npmPath "opencode-jce.cmd")');
+    expect(ps).toContain('[IO.File]::Move($oldShims[$path], $path)');
   });
 
-  test("Unix install and update remove stale npm opencode-jce shims", () => {
+  test("Unix update handles stale npm shims; installer does not delete package-managed files", () => {
     const source = readFileSync(join(process.cwd(), "src", "commands", "update.ts"), "utf-8");
     const sh = readFileSync(join(process.cwd(), "install.sh"), "utf-8");
 
     expect(source).toContain("npmBinDir");
     expect(source).toContain('[bunBinDir, npmBinDir].filter(Boolean)');
     expect(source).toContain('"opencode-jce"');
-    expect(sh).toContain('npm_bin="$(npm bin -g 2>/dev/null || true)"');
-    expect(sh).toContain('rm -f "$npm_bin/opencode-jce"');
+    expect(sh).not.toContain('rm -f "$npm_bin/opencode-jce"');
   });
 
   test("plugin command exposes interactive JCE model configuration", () => {

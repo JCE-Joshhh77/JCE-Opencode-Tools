@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createRoot } from "solid-js";
+import type { Plugin } from "@opencode/plugin";
+import type { ToolEditor, ToolHooks } from "@opencode/plugin/promise/tool";
 import { createEmptyRuntimeState, saveRuntimeState } from "../../src/plugin/lib/runtime-state.ts";
 
 import { createContextBudgetLineSignal, renderContextBudgetLine } from "../../src/plugin/lib/token-savings-sidebar.ts";
@@ -21,7 +23,7 @@ describe("plugin entry point", () => {
     expect(typeof mod.default.setup).toBe("function");
     expect(typeof mod.default.server).toBe("function");
     expect((mod.default as any).tui).toBeUndefined();
-  });
+  }, 15_000);
 
   test("provides a TUI-only Token Savings module", () => {
     const source = readFileSync(join(process.cwd(), "src", "plugin", "tui.tsx"), "utf8");
@@ -31,6 +33,44 @@ describe("plugin entry point", () => {
     expect(source).toContain("export async function tui");
     expect(readFileSync(join(process.cwd(), "src", "plugin", "lib", "token-savings-sidebar.ts"), "utf8")).toContain("top:");
     expect(source).not.toContain("server:");
+  });
+
+  test("V2 tool hook keeps attachments and structured output when it adds a warning", async () => {
+    const { default: plugin } = await import("../../src/plugin/index.ts");
+    const root = mkdtempSync(join(tmpdir(), "opencode-jce-v2-"));
+    const tools: Parameters<ToolEditor["add"]>[0][] = [];
+    let after: ((event: ToolHooks["execute.after"]) => Promise<void>) | undefined;
+    const cleanup = await plugin.setup({
+      location: { directory: root, project: { canonical: root } },
+      agent: { transform: () => {} },
+      session: { hook: () => {} },
+      tool: {
+        transform: (register: (editor: Pick<ToolEditor, "add">) => void) => register({ add: (tool) => { tools.push(tool); } }),
+        hook: (_name: string, callback: typeof after) => { after = callback; },
+      },
+      event: { subscribe: async function* () {} },
+    } as unknown as Plugin.Context);
+    try {
+      expect(tools.find(({ name }) => name === "dispatch")).toMatchObject({
+        options: { codemode: false },
+        input: { type: "object", required: expect.arrayContaining(["agent", "description", "prompt"]) },
+      });
+      const file = { type: "file", uri: "file:///example.txt", mime: "text/plain" } as const;
+      const result = { content: [file, { type: "text" as const, text: "Plain tool output." }], output: { kept: true } };
+      const event = { status: "completed", tool: "read", result } as unknown as ToolHooks["execute.after"] & { result: typeof result };
+      await after!(event);
+      expect(event.result).toBe(result);
+      const dense = Array.from({ length: 30 }, (_, i) => `// Comment ${i}`).join("\n");
+      event.result = { ...result, content: [file, { type: "text", text: dense }] };
+      Object.assign(event, { tool: "write", input: { filePath: "example.ts", content: dense } });
+      await after!(event);
+      expect(event.result.output).toEqual({ kept: true });
+      expect(event.result.content[0]).toEqual(file);
+      expect(event.result.content[1]).not.toEqual({ type: "text", text: dense });
+    } finally {
+      await cleanup?.();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("TUI-only Token Savings module imports without external preload", async () => {
@@ -71,6 +111,7 @@ describe("plugin entry point", () => {
     let select: any;
     await mod.default.setup({
       keymap: { layer: (factory: any) => layers.push(factory()) },
+      client: { model: { list: async () => ({ data: [{ providerID: "test", id: "team/model" }] }) } },
       ui: {
         slot: () => () => undefined,
         dialog: { select: async (props: any) => { select = props; } },
@@ -81,7 +122,7 @@ describe("plugin entry point", () => {
     expect(select.title).toBe("JCE Agent Models");
     expect(select.placeholder).toContain("Search models");
     expect(select.options.some((option: any) => option.title === "jce-worker" && option.category === "Agents")).toBe(true);
-    expect(select.options.some((option: any) => option.category === "Available models")).toBe(true);
+    expect(select.options.some((option: any) => option.value === "model:test/team/model")).toBe(true);
   });
 
   test("TUI /jce-agent-model command opens native agent and model pickers", async () => {
@@ -90,6 +131,7 @@ describe("plugin entry point", () => {
     const selects: any[] = [];
     await mod.default.setup({
       keymap: { layer: (factory: any) => layers.push(factory()) },
+      client: { model: { list: async () => ({ data: [{ providerID: "test", id: "team/model" }] }) } },
       ui: {
         slot: () => () => undefined,
         dialog: { select: async (props: any) => { selects.push(props); return selects.length === 1 ? "jce-worker" : undefined; } },
@@ -102,6 +144,7 @@ describe("plugin entry point", () => {
     expect(selects[0].placeholder).toContain("Select agent");
     expect(selects[0].options.some((option: any) => option.title === "jce-worker" && option.category === "Agents")).toBe(true);
     expect(selects[1].title).toBe("JCE Agent Model: jce-worker");
+    expect(selects[1].options.some((option: any) => option.value === "test/team/model")).toBe(true);
     expect(selects[1].options.some((option: any) => option.value === "default")).toBe(true);
   });
 

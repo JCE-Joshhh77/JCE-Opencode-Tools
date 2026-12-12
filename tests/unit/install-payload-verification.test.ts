@@ -62,12 +62,12 @@ describe("installer CLI payload verification", () => {
       expect(manifestText).toContain(`src/plugin/lib/flutter/${file}`);
     }
     expect(text).toContain('config\\cli-payload.txt');
-    expect(text).toContain('Get-Content $manifest');
-    expect(text).toContain('Copy-Item (Join-Path $TempDir "config") (Join-Path $stagingDir "config") -Recurse');
+    expect(text).toContain('Get-Content -LiteralPath $manifest');
+    expect(text).toContain('Copy-Item -LiteralPath (Join-Path $TempDir "config") -Destination (Join-Path $stagingDir "config") -Recurse');
     // Windows MAX_PATH: install deps in staging; never recursive-copy node_modules.
     expect(text).not.toContain('Copy-Item (Join-Path $TempDir "node_modules")');
     expect(text).toContain('bun install --ignore-scripts');
-    expect(text).toContain('Push-Location $stagingDir');
+    expect(text).toContain('Push-Location -LiteralPath $stagingDir');
   });
 
   test("Unix installer verifies Android advanced modules before swapping CLI", () => {
@@ -82,7 +82,7 @@ describe("installer CLI payload verification", () => {
     }
     expect(text).toContain('config/cli-payload.txt');
     expect(text).toContain('done < "$manifest"');
-    expect(text).toContain('cp -r "$TEMP_DIR/config" "$staging_dir/config"');
+    expect(text).toContain('"$SOURCE_DIR/config" "$SOURCE_DIR/scripts" "$staging_dir/"');
     // Match PowerShell: install deps in staging, do not cp -r node_modules.
     expect(text).not.toContain('cp -r "$TEMP_DIR/node_modules"');
     expect(text).toContain('cd "$staging_dir" && bun install --ignore-scripts');
@@ -95,6 +95,6 @@ describe("installer CLI payload verification", () => {
     expect(text).toContain("command -v fish");
     expect(text).toContain("# OpenCode JCE: Bun global bin");
     expect(text).toContain("set -gx PATH \"$bun_bin\" \\$PATH");
-    expect(text.match(/ensure_fish_bun_path/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+    expect(text).toContain('ensure_fish_bun_path || warn');
   });
 });

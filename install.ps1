@@ -5,7 +5,7 @@
 # ===================================================================
 
 $ErrorActionPreference = "Stop"
-$Version = "3.10.0"
+$Version = "3.10.1"
 $RepoUrl = "https://github.com/JCETools-Petra/JCE-Opencode-Tools.git"
 $TempDir = Join-Path $env:TEMP "opencode-jce-install-$([System.IO.Path]::GetRandomFileName())"
 $JceBinDir = Join-Path $env:USERPROFILE ".opencode-jce\bin"
@@ -13,13 +13,12 @@ $JceLspDir = Join-Path $env:LOCALAPPDATA "opencode-jce\lsp"
 
 # ConfigDir is set by Detect-OpenCodeConfig below (after helpers are defined)
 $ConfigDir = $null
+$InstallerInputPiped = $MyInvocation.ExpectingInput
 
 # Status tracking
 $GitStatus = "skip"
 $BunStatus = "skip"
-$OpenCodeStatus = "skip"
 $LspInstalled = 0
-$CliInstallFailed = $false
 
 # --- Helper Functions ---
 
@@ -28,7 +27,7 @@ function Write-Banner {
     Write-Host "====================================================" -ForegroundColor Cyan
     Write-Host "       OpenCode JCE Installer v$Version" -ForegroundColor Cyan
     Write-Host "====================================================" -ForegroundColor Cyan
-    Write-Host "  Installing: Git, Bun, OpenCode CLI" -ForegroundColor Cyan
+    Write-Host "  Requires: OpenCode CLI; installs Git and Bun when enabled" -ForegroundColor Cyan
     Write-Host "  Configuring: Agents, Profiles, MCP, LSP" -ForegroundColor Cyan
     Write-Host "====================================================" -ForegroundColor Cyan
     Write-Host ""
@@ -67,17 +66,16 @@ function Install-FactoryDroidPlugin($factoryDir) {
 }
 
 function Add-UserPath($dir) {
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 
     $paths = @($env:Path -split ";") | Where-Object { $_ }
-    if ($paths -notcontains $dir) { $env:Path = "$dir;$env:Path" }
-
     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
     $userPaths = @($userPath -split ";") | Where-Object { $_ }
     if ($userPaths -notcontains $dir) {
         $newUserPath = if ($userPath) { "$dir;$userPath" } else { $dir }
         [System.Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
     }
+    if ($paths -notcontains $dir) { $env:Path = "$dir;$env:Path" }
 }
 
 function Get-KnownCommandPath($cmd) {
@@ -116,47 +114,25 @@ function Invoke-InstallCommand($command) {
 }
 
 function Invoke-NativeCommand($exe, [string[]]$arguments) {
-    $prevEA = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $exe @arguments 2>&1 | Out-Null
-    $code = $LASTEXITCODE
-    $ErrorActionPreference = $prevEA
-
-    if ($code -ne 0) { throw "Exit code $code" }
+    $global:LASTEXITCODE = -1
+    $output = & $exe @arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "$exe exited with code ${LASTEXITCODE}: $($output -join [Environment]::NewLine)" }
 }
 
 function Test-JceCliPayload($dir) {
-    $manifest = Join-Path $TempDir "config\cli-payload.txt"
-    if (-not (Test-Path $manifest)) {
+    $manifest = Join-Path $dir "config\cli-payload.txt"
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
         throw "CLI payload manifest missing: $manifest"
     }
-    $required = Get-Content $manifest | Where-Object { $_.Trim() -ne "" -and -not $_.Trim().StartsWith("#") } | ForEach-Object { $_.Replace("/", "\") }
+    $required = Get-Content -LiteralPath $manifest | Where-Object { $_.Trim() -ne "" -and -not $_.Trim().StartsWith("#") } | ForEach-Object { $_.Trim().Replace("/", "\") }
     $missing = @()
     foreach ($file in $required) {
-        if (-not (Test-Path (Join-Path $dir $file))) { $missing += $file }
+        if (-not (Test-Path -LiteralPath (Join-Path $dir $file) -PathType Leaf)) { $missing += $file }
     }
     if ($missing.Count -gt 0) {
         throw "CLI payload is incomplete; missing: $($missing -join ', ')"
     }
-}
-
-function Stop-StaleOpenCodeProcesses {
-    if ($env:OPENCODE_JCE_SKIP_PROCESS_CLEANUP -eq "1") { return }
-    try {
-        $currentPid = $PID
-        $canonicalCli = if (Test-Path (Join-Path $ConfigDir "cli")) { (Resolve-Path (Join-Path $ConfigDir "cli")).Path } else { $null }
-        $targets = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-            $_.ProcessId -ne $currentPid -and $_.CommandLine -and
-            $_.CommandLine -notmatch 'opencode-jce(\.cmd|\.ps1|\.exe)?\s+.*\bupdate\b' -and
-            $canonicalCli -and ($_.CommandLine -like "*$canonicalCli\src\plugin\index.ts*" -or $_.CommandLine -like "*$canonicalCli\src\mcp\context-keeper.ts*")
-        }
-        foreach ($target in $targets) {
-            try { Stop-Process -Id $target.ProcessId -Force:$false -ErrorAction SilentlyContinue } catch {}
-        }
-        if ($targets.Count -gt 0) {
-            Write-Warn "Stopped $($targets.Count) stale OpenCode process(es) so the updated plugin/CLI is loaded next run."
-        }
-    } catch {}
 }
 
 function Install-GoLsp {
@@ -324,87 +300,38 @@ function Install-LuaLsp {
 # --- Auto-Detect OpenCode Config Path ---
 
 function Detect-OpenCodeConfig {
-    Write-Info "Detecting OpenCode config directory..."
-
-    # Candidate paths in priority order
-    $candidates = @()
-
-    # 1. Check XDG_CONFIG_HOME (if set)
     if ($env:XDG_CONFIG_HOME) {
-        $candidates += Join-Path $env:XDG_CONFIG_HOME "opencode"
+        return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $env:XDG_CONFIG_HOME "opencode"))
     }
-
-    # 2. ~/.config/opencode (OpenCode standard on all platforms)
-    $candidates += Join-Path $env:USERPROFILE ".config\opencode"
-
-    # Search for existing OpenCode config (opencode.json is the marker)
-    foreach ($path in $candidates) {
-        $marker = Join-Path $path "opencode.json"
-        if (Test-Path $marker) {
-            Write-Ok "Found OpenCode config at: $path"
-            return $path
-        }
-    }
-
-    # No existing config found - try to ask OpenCode CLI directly
-    if (Test-Command "opencode") {
-        try {
-            $prevEA = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            # OpenCode stores config next to its own binary config
-            $opencodeWhich = (Get-Command opencode -ErrorAction Stop).Source
-            $ErrorActionPreference = $prevEA
-            # Check if there's a config dir next to where opencode looks
-        } catch {}
-    }
-
-    # Default: ~/.config/opencode/ (OpenCode standard)
-    $defaultPath = Join-Path $env:USERPROFILE ".config\opencode"
-    Write-Info "No existing config found. Using default: $defaultPath"
-    return $defaultPath
+    return (Join-Path $env:USERPROFILE ".config\opencode")
 }
 
-function Backup-ExistingConfig {
-    param([string]$ConfigDir)
-
-    if (-not (Test-Path $ConfigDir)) { return }
-
-    # Check if there's anything worth backing up
-    $hasContent = [bool](Get-ChildItem $ConfigDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if (-not $hasContent) { return }
-
-    $timestamp = Get-Date -Format "yyyy-MM-dd_HHmmss"
-    $backupDir = "${ConfigDir}.backup.${timestamp}"
-    $backupIndex = 1
-    while (Test-Path $backupDir) {
-        $backupDir = "${ConfigDir}.backup.${timestamp}.${backupIndex}"
-        $backupIndex++
+function Test-InteractiveConsole {
+    if ($InstallerInputPiped -or $env:CI -or $Host.Name -ne "ConsoleHost" -or -not [Environment]::UserInteractive) { return $false }
+    foreach ($arg in [Environment]::GetCommandLineArgs() | Select-Object -Skip 1) {
+        if ($arg -match '^[/-](?:f(?:ile)?|c(?:ommand)?|ec?|encodedcommand)$') { break }
+        if ($arg -match '^[/-]noni' -and 'NonInteractive'.StartsWith($arg.Substring(1), [StringComparison]::OrdinalIgnoreCase)) { return $false }
     }
-
-    Write-Info "Backing up existing config to: $backupDir"
-    try {
-        Copy-Item $ConfigDir $backupDir -Recurse -Force
-        Write-Ok "Backup created: $backupDir"
-    } catch {
-        Write-Err "Backup failed: $($_.Exception.Message). Aborting to protect existing config."
-    }
+    try { return (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch { return $false }
 }
 
-function Get-OpenCodeMajorVersion {
-    if ($env:OPENCODE_JCE_OPENCODE_MAJOR -in @("1", "2")) {
-        return [int]$env:OPENCODE_JCE_OPENCODE_MAJOR
-    }
-    if (Test-Command "opencode") {
+function Find-OpenCodeCli($requestedMajor) {
+    $ErrorActionPreference = "Continue"
+    foreach ($name in @("opencode", "opencode2")) {
+        $command = Get-Command $name -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $command) { continue }
         try {
-            $output = (& opencode --version 2>$null | Out-String).Trim()
-            if ($output -match '(?i)(?:^|\s|v)(\d+)(?:\.|\s|$)') {
-                return $(if ([int]$Matches[1] -ge 2) { 2 } else { 1 })
-            }
-        } catch {}
+            $global:LASTEXITCODE = -1
+            $output = (& $command.Source --version 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $output -notmatch '^(?:opencode\s+)?v?(?<major>[12])\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$') { continue }
+            $major = $Matches.major
+            if ($name -eq "opencode2" -and $major -ne "2") { continue }
+            if ($requestedMajor -and $major -ne $requestedMajor) { continue }
+            return @{ Name = $name; Major = $major; Version = $output }
+        } catch { continue }
     }
-    if (Test-Path (Join-Path $ConfigDir "cli.json")) { return 2 }
-    if (Test-Path (Join-Path $ConfigDir "tui.json")) { return 1 }
-    return 2
+    $target = if ($requestedMajor) { "V$requestedMajor" } else { "V1 or V2" }
+    throw "No matching OpenCode $target executable found. Install it and confirm 'opencode --version' (or 'opencode2 --version' for V2), then rerun. See https://opencode.ai/download"
 }
 
 # --- Installation Steps ---
@@ -443,12 +370,14 @@ function Install-Bun {
         return
     }
 
-    Write-Info "Installing Bun..."
+    if ($env:OPENCODE_JCE_ALLOW_UNVERIFIED_DOWNLOAD -ne "1") {
+        throw "Bun bootstrap has no pinned checksum. Install Bun manually from https://bun.sh/docs/installation or explicitly set OPENCODE_JCE_ALLOW_UNVERIFIED_DOWNLOAD=1."
+    }
+    Write-Warn "Installing Bun with explicitly allowed unverified bootstrap..."
     try {
-        irm bun.sh/install.ps1 | iex
-        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+        Invoke-RestMethod https://bun.sh/install.ps1 | Invoke-Expression
         $bunPath = Join-Path $env:USERPROFILE ".bun\bin"
-        if (Test-Path $bunPath) { $env:Path += ";$bunPath" }
+        if (Test-Path -LiteralPath $bunPath) { $env:Path = "$bunPath;$env:Path" }
 
         if (Test-Command "bun") {
             Write-Ok "Bun installed: v$(bun --version)"
@@ -461,511 +390,179 @@ function Install-Bun {
     }
 }
 
-function Install-OpenCode {
-    Write-Info "Checking OpenCode CLI..."
-    if (Test-Command "opencode") {
-        Write-Skip "OpenCode CLI already installed"
-        $script:OpenCodeStatus = "skip"
-        return
-    }
-
-    Write-Info "Installing OpenCode CLI..."
-    try {
-        bun install -g --trust @opencode-ai/cli
-        $bunBin = Join-Path $env:USERPROFILE ".bun\bin"
-        if (Test-Path $bunBin) { $env:Path += ";$bunBin" }
-
-        if (Test-Command "opencode") {
-            Write-Ok "OpenCode CLI installed"
-            $script:OpenCodeStatus = "installed"
-        } elseif (Test-Command "opencode2") {
-            # @opencode-ai/cli beta registers the binary as "opencode2".
-            # Create an "opencode.cmd" shim -> "opencode2" for compatibility.
-            if (-not (Test-Path $bunBin)) { New-Item -ItemType Directory -Path $bunBin -Force | Out-Null }
-            $shim = Join-Path $bunBin "opencode.cmd"
-            "@echo off`r`nopencode2 %*" | Set-Content -Path $shim -Encoding ascii
-            Write-Info "Created 'opencode.cmd' shim -> 'opencode2' for compatibility"
-            if (Test-Command "opencode") {
-                Write-Ok "OpenCode CLI installed"
-                $script:OpenCodeStatus = "installed"
-            } else {
-                Write-Warn "OpenCode CLI installed as 'opencode2' (shim creation failed). Use 'opencode2' command."
-                $script:OpenCodeStatus = "installed"
-            }
-        } else {
-            $script:OpenCodeStatus = "failed"
-            Write-Err "OpenCode CLI installation failed"
+function Get-InstallSource {
+    if (Test-Path Env:OPENCODE_JCE_INSTALL_SOURCE_DIR) {
+        $sourcePath = $env:OPENCODE_JCE_INSTALL_SOURCE_DIR
+        if ([string]::IsNullOrWhiteSpace($sourcePath)) { throw "OPENCODE_JCE_INSTALL_SOURCE_DIR is empty." }
+        $source = Get-Item -LiteralPath $sourcePath
+        if (-not $source.PSIsContainer -or $source.PSProvider.Name -ne "FileSystem") {
+            throw "OPENCODE_JCE_INSTALL_SOURCE_DIR must point to a local checkout directory."
         }
-    } catch {
-        $script:OpenCodeStatus = "failed"
-        Write-Err "Failed to install OpenCode CLI: $_"
+        Write-Info "Using explicit checkout source (not release): $($source.FullName)"
+        return $source.FullName
+    }
+    # Install immutable release tag and verify its commit before writing config.
+    Write-Info "Downloading configuration from GitHub..."
+    $ErrorActionPreference = "Continue"
+    $releaseRefs = @(git ls-remote $RepoUrl "refs/tags/v$Version^{}" "refs/tags/v$Version" 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "Failed to resolve release tag v$Version." }
+    $peeledRef = $releaseRefs | Where-Object { $_ -match '\^\{\}$' } | Select-Object -First 1
+    $releaseSha = if ($peeledRef) { ($peeledRef -split "\s+")[0] } elseif ($releaseRefs.Count -gt 0) { ($releaseRefs[0] -split "\s+")[0] } else { $null }
+    if ($releaseSha -notmatch '^[a-f0-9]{40}$') { throw "Release tag v$Version has no resolvable commit SHA; refusing unverified install." }
+    Invoke-NativeCommand "git" @("clone", "--depth", "1", "--branch", "v$Version", $RepoUrl, $TempDir)
+    $actualSha = (git -C $TempDir rev-parse HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Failed to read release commit SHA." }
+    if ($actualSha -ne $releaseSha) { throw "Release integrity check failed for v$Version." }
+    Write-Ok "Repository downloaded"
+    return $TempDir
+}
+
+function Copy-InstallConfigSnapshot($from, $to, [string[]]$names) {
+    foreach ($name in $names) {
+        $item = Get-Item -LiteralPath (Join-Path $from $name) -Force -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing symlinked installer path: $($item.FullName)" }
+        $destination = Join-Path $to $name
+        if ($item.PSIsContainer) {
+            [IO.Directory]::CreateDirectory($destination) | Out-Null
+            Copy-InstallConfigSnapshot $item.FullName $destination @(Get-ChildItem -LiteralPath $item.FullName -Force | ForEach-Object Name)
+        } else {
+            Copy-Item -LiteralPath $item.FullName -Destination $destination -Force
+        }
     }
 }
 
 function Deploy-Config {
-    Write-Info "Deploying configuration..."
-
-    if ((Test-Path $ConfigDir) -and ((Get-Item $ConfigDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Write-Err "Refusing to install through symlinked config directory: $ConfigDir"
+    $TempDir = Get-InstallSource # Checkout input is never cleaned up by this function.
+    $installDir = Join-Path $ConfigDir "cli"
+    $bunPath = Join-Path $env:USERPROFILE ".bun\bin"
+    $npmPath = Join-Path $env:APPDATA "npm"
+    foreach ($destination in @($installDir, $bunPath, $npmPath)) {
+        for ($path = $destination; $path; $path = Split-Path -Parent $path) {
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if ($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+                throw "Installer requires a non-symlink directory: $path"
+            }
+        }
     }
-
-    # Install immutable release tag and verify its commit before writing config.
-    if (Test-Path $TempDir) { Remove-Item $TempDir -Recurse -Force }
-    Write-Info "Downloading configuration from GitHub..."
-    $prevErrorAction = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $releaseRefs = @(git ls-remote $RepoUrl "refs/tags/v$Version^{}" "refs/tags/v$Version" 2>$null)
-    $peeledRef = $releaseRefs | Where-Object { $_ -match '\^\{\}$' } | Select-Object -First 1
-    $releaseSha = if ($peeledRef) { ($peeledRef -split "\s+")[0] } elseif ($releaseRefs.Count -gt 0) { ($releaseRefs[0] -split "\s+")[0] } else { $null }
-    if (-not $releaseSha) { Write-Err "Release tag v$Version has no resolvable commit SHA; refusing unverified install." }
-    git clone --depth 1 --branch "v$Version" $RepoUrl $TempDir 2>$null
-    $ErrorActionPreference = $prevErrorAction
-    if (!(Test-Path (Join-Path $TempDir "config"))) {
-        Write-Err "Failed to clone release v$Version. Check your internet connection."
+    $id = [IO.Path]::GetRandomFileName()
+    $stagingDir = Join-Path (Split-Path -Parent $ConfigDir) ".jce-stage-$id"
+    $backupDir = "$ConfigDir.backup.$id"
+    $previousCli = Join-Path $backupDir "cli"
+    $shim = Join-Path $bunPath "opencode-jce.cmd"
+    $newShim = Join-Path $bunPath ".opencode-jce-$id.cmd"
+    if (Test-Path Env:OPENCODE_JCE_INSTALL_SOURCE_DIR) {
+        $prefix = $TempDir.TrimEnd('\') + '\'
+        foreach ($path in @($ConfigDir, $bunPath, $npmPath)) {
+            if (($path.TrimEnd('\') + '\').StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Installer output must be outside the explicit source checkout: $path"
+            }
+        }
+        if ($prefix.StartsWith(($ConfigDir.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Explicit source checkout must be outside the install config directory: $ConfigDir"
+        }
     }
-    $actualSha = (git -C $TempDir rev-parse HEAD 2>$null).Trim()
-    if ($actualSha -ne $releaseSha) { Write-Err "Release integrity check failed for v$Version." }
-    Write-Ok "Repository downloaded"
-
-    # Ensure config directory exists
-    New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $ConfigDir "profiles") -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $ConfigDir "prompts") -Force | Out-Null
-
-    # Deploy configuration (safe merge - only add what is missing)
-    Write-Info "Merging configuration (preserving existing settings)..."
-    $sourceConfig = Join-Path $TempDir "config"
-    Deploy-ConfigSafe $sourceConfig $ConfigDir
-
-    Write-Ok "Configuration deployed to: $ConfigDir"
-
-    # Install opencode-jce CLI globally
-    Write-Info "Installing opencode-jce CLI..."
+    $oldShims = @{}
+    $payloadActivated = $false
+    $mergeStarted = $false
+    $shimActivated = $false
+    $configExisted = Test-Path -LiteralPath $ConfigDir
+    # These are the destinations owned by scripts/merge-config.ts.
+    $managed = @("profiles", "prompts", "skills", "mcp.json", "agents.json", "lsp.json", "opencode.json", "tui.json", "cli.json", "AGENTS.md", "fallback.json")
+    $invalidPattern = '^(opencode|tui|cli)\.json\.invalid-'
     try {
-        # Create .cmd wrapper in bun bin directory
-        $bunPath = Join-Path $env:USERPROFILE ".bun\bin"
-        if (!(Test-Path $bunPath)) { New-Item -ItemType Directory -Path $bunPath -Force | Out-Null }
-
-        # Remove broken files that bun install -g creates on Windows
-        Remove-Item (Join-Path $bunPath "opencode-jce") -Force -ErrorAction SilentlyContinue
-        Remove-Item (Join-Path $bunPath "opencode-jce.bunx") -Force -ErrorAction SilentlyContinue
-        Remove-Item (Join-Path $bunPath "opencode-jce.exe") -Force -ErrorAction SilentlyContinue
-        $npmPath = Join-Path $env:APPDATA "npm"
-        Remove-Item (Join-Path $npmPath "opencode-jce") -Force -ErrorAction SilentlyContinue
-        Remove-Item (Join-Path $npmPath "opencode-jce.ps1") -Force -ErrorAction SilentlyContinue
-        Remove-Item (Join-Path $npmPath "opencode-jce.cmd") -Force -ErrorAction SilentlyContinue
-
-        $installDir = Join-Path $ConfigDir "cli"
-        $stagingDir = Join-Path $ConfigDir ".cli-install-new"
-        $backupDir = Join-Path $ConfigDir ".cli-install-backup"
-        
-        # Copy CLI source only (no node_modules). Recursive Copy-Item of node_modules
-        # fails on Windows MAX_PATH with deep @babel nested trees from bun install.
-        # Install deps in staging with bun instead (junctions + short paths).
-        Remove-Item $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
-        Copy-Item (Join-Path $TempDir "src") (Join-Path $stagingDir "src") -Recurse
-        Copy-Item (Join-Path $TempDir "schemas") (Join-Path $stagingDir "schemas") -Recurse
-        Copy-Item (Join-Path $TempDir "config") (Join-Path $stagingDir "config") -Recurse
-        $scriptsDir = Join-Path $TempDir "scripts"
-        if (Test-Path $scriptsDir) { Copy-Item $scriptsDir (Join-Path $stagingDir "scripts") -Recurse }
-        Copy-Item (Join-Path $TempDir "package.json") $stagingDir
-        Copy-Item (Join-Path $TempDir "tsconfig.json") $stagingDir
-        foreach ($lockName in @("bun.lock", "bun.lockb", "package-lock.json")) {
-            $lockSrc = Join-Path $TempDir $lockName
-            if (Test-Path $lockSrc) { Copy-Item $lockSrc $stagingDir }
+        Write-Info "Staging opencode-jce payload and dependencies..."
+        [IO.Directory]::CreateDirectory($stagingDir) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $TempDir "config") -Destination (Join-Path $stagingDir "config") -Recurse
+        foreach ($name in @("src", "schemas", "scripts", "package.json", "tsconfig.json")) {
+            Copy-Item -LiteralPath (Join-Path $TempDir $name) -Destination $stagingDir -Recurse
+        }
+        foreach ($name in @("bun.lock", "bun.lockb", "package-lock.json")) {
+            $lock = Join-Path $TempDir $name
+            if (Test-Path -LiteralPath $lock) { Copy-Item -LiteralPath $lock -Destination $stagingDir }
         }
         Test-JceCliPayload $stagingDir
-        Push-Location $stagingDir
-        $prevErrorAction2 = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        bun install --ignore-scripts 2>$null
-        $bunInstallExit = $LASTEXITCODE
-        $ErrorActionPreference = $prevErrorAction2
-        Pop-Location
-        if ($bunInstallExit -ne 0) {
-            throw "bun install --ignore-scripts failed in CLI staging directory"
-        }
-        if (!(Test-Path (Join-Path $stagingDir "node_modules"))) {
-            throw "CLI staging missing node_modules after bun install"
-        }
-        if (Test-Path $installDir) { Rename-Item $installDir $backupDir -Force }
+        if (-not (Test-Path -LiteralPath (Join-Path $stagingDir "scripts\merge-config.ts") -PathType Leaf)) { throw "Staged payload is missing scripts\merge-config.ts." }
+        Push-Location -LiteralPath $stagingDir
         try {
-            Rename-Item $stagingDir $installDir -Force
-            Remove-Item $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {
-            if ((-not (Test-Path $installDir)) -and (Test-Path $backupDir)) {
-                Rename-Item $backupDir $installDir -Force
+            # bun install --ignore-scripts: never run release lifecycle scripts before activation.
+            Invoke-NativeCommand "bun" @("install", "--ignore-scripts")
+        } finally { Pop-Location }
+        if (-not (Test-Path -LiteralPath (Join-Path $stagingDir "node_modules") -PathType Container)) { throw "CLI staging missing node_modules after bun install." }
+        Invoke-NativeCommand "bun" @("run", (Join-Path $stagingDir "src\index.ts"), "--version")
+
+        [IO.Directory]::CreateDirectory($backupDir) | Out-Null
+        if ($configExisted) {
+            $managed += @(Get-ChildItem -LiteralPath $ConfigDir -Force | Where-Object Name -Match $invalidPattern | ForEach-Object Name)
+            Copy-InstallConfigSnapshot $ConfigDir $backupDir $managed
+        }
+        [IO.Directory]::CreateDirectory($bunPath) | Out-Null
+        $cmdPath = (Join-Path $installDir "src\index.ts").Replace('%', '%%')
+        Set-Content -LiteralPath $newShim -Value "@echo off`r`nsetlocal DisableDelayedExpansion`r`nbun run `"$cmdPath`" -- %*" -Encoding ASCII
+        [IO.Directory]::CreateDirectory($ConfigDir) | Out-Null
+        if (Test-Path -LiteralPath $installDir) { [IO.Directory]::Move($installDir, $previousCli) }
+        [IO.Directory]::Move($stagingDir, $installDir)
+        $payloadActivated = $true
+
+        $mergeStarted = $true
+        Deploy-ConfigSafe (Join-Path $installDir "config") $ConfigDir
+        foreach ($path in @($shim, (Join-Path $bunPath "opencode-jce"), (Join-Path $bunPath "opencode-jce.bunx"), (Join-Path $bunPath "opencode-jce.exe"), (Join-Path $npmPath "opencode-jce"), (Join-Path $npmPath "opencode-jce.ps1"), (Join-Path $npmPath "opencode-jce.cmd"))) {
+            if (Test-Path -LiteralPath $path) {
+                $saved = "$path.jce-backup-$id"
+                [IO.File]::Move($path, $saved)
+                $oldShims[$path] = $saved
             }
-            throw "Could not install CLI source; previous CLI restored. $($_.Exception.Message)"
         }
-
-        # Create .cmd wrapper
-        $cmdContent = "@echo off`r`nbun run `"$installDir\src\index.ts`" -- %*"
-        Set-Content -Path (Join-Path $bunPath "opencode-jce.cmd") -Value $cmdContent -Encoding ASCII
-
-        # Add bun bin to PATH if not already there
-        $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-        if ($userPath -notlike "*\.bun\bin*") {
-            [System.Environment]::SetEnvironmentVariable("Path", "$userPath;$bunPath", "User")
+        [IO.File]::Move($newShim, $shim)
+        $shimActivated = $true
+        Invoke-NativeCommand $shim @("--version")
+        Add-UserPath $bunPath
+    } catch {
+        $failure = $_
+        $recoveryErrors = @()
+        if ($shimActivated) {
+            try { [IO.File]::Delete($shim) } catch { $recoveryErrors += $_ }
         }
-        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-
-        if (Test-Command "opencode-jce") {
-            Write-Ok "opencode-jce CLI installed globally"
-        } else {
-            Write-Warn "opencode-jce installed. Restart PowerShell to use it."
+        foreach ($path in $oldShims.Keys) {
+            try { [IO.File]::Move($oldShims[$path], $path) } catch { $recoveryErrors += $_ }
         }
         try {
-            $factoryDir = Join-Path $ConfigDir "factory-jce"
-            & bun run (Join-Path $installDir "src\index.ts") -- factory export --output $factoryDir --clean --sync-personal | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
-            Write-Ok "Factory Droid plugin package exported to: $factoryDir"
-            Install-FactoryDroidPlugin $factoryDir
-        } catch {
-            Write-Warn "Factory Droid export failed. Run 'opencode-jce factory export' after install. $($_.Exception.Message)"
+            if ($payloadActivated) { [IO.Directory]::Move($installDir, $stagingDir) }
+            if (Test-Path -LiteralPath $previousCli) { [IO.Directory]::Move($previousCli, $installDir) }
+        } catch { $recoveryErrors += $_ }
+        if ($mergeStarted) {
+            try {
+                $managed += @(Get-ChildItem -LiteralPath $ConfigDir -Force | Where-Object Name -Match $invalidPattern | ForEach-Object Name)
+                foreach ($name in ($managed | Select-Object -Unique)) {
+                    $path = Join-Path $ConfigDir $name
+                    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+                }
+                Copy-InstallConfigSnapshot $backupDir $ConfigDir $managed
+            } catch { $recoveryErrors += $_ }
         }
-        Stop-StaleOpenCodeProcesses
-    } catch {
-        Write-Warn "Could not install opencode-jce CLI globally: $_"
-        $script:CliInstallFailed = $true
+        if (-not $configExisted -and (Test-Path -LiteralPath $ConfigDir)) {
+            try {
+                if (-not (Get-ChildItem -LiteralPath $ConfigDir -Force | Select-Object -First 1)) { [IO.Directory]::Delete($ConfigDir) }
+            } catch { $recoveryErrors += $_ }
+        }
+        if ($recoveryErrors.Count) { throw "Installation failed: $failure. Rollback errors: $($recoveryErrors -join '; '). Preserve recovery files in '$backupDir' and shim backups ending in '.jce-backup-$id'." }
+        throw $failure
+    } finally {
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $newShim -Force -ErrorAction SilentlyContinue
     }
-
-    # Cleanup
-    Remove-Item $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($saved in $oldShims.Values) { Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $previousCli) { Remove-Item -LiteralPath $previousCli -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($configExisted) { Write-Info "Pre-install config backup: $backupDir" } else { Remove-Item -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue }
+    Write-Ok "Configuration deployed to: $ConfigDir"
+    Write-Ok "Verified opencode-jce shim: $shim"
 }
 
 function Deploy-ConfigSafe($sourceDir, $targetDir) {
-    # First try merge-config.ts (handles JSON-level merging properly)
-    $installDir = Join-Path $targetDir "cli"
-    $mergeScript = Join-Path $TempDir "scripts\merge-config.ts"
-    if ((Test-Path $mergeScript) -and (Test-Command "bun")) {
-        try {
-            $prevEA = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            $output = bun run $mergeScript $sourceDir $targetDir 2>&1
-            $exitCode = $LASTEXITCODE
-            $ErrorActionPreference = $prevEA
-            if ($exitCode -ne 0) {
-                throw "exit code $exitCode. $output"
-            }
-            Write-Ok "Configuration merged via merge-config.ts"
-            # merge-config.ts handles mcp.json, opencode.json, agents.json, lsp.json, profiles, prompts, skills, and AGENTS.md
-            return
-        } catch {
-            Write-Warn "merge-config.ts failed: $($_.Exception.Message). Falling back to manual merge..."
-        }
-    }
-
-    # Fallback: manual merge with JSON-level merging for mcp.json
-    $simpleFiles = @("agents.json", "lsp.json", "fallback.json")
-    foreach ($file in $simpleFiles) {
-        $src = Join-Path $sourceDir $file
-        $dst = Join-Path $targetDir $file
-        if ((Test-Path $src) -and !(Test-Path $dst)) {
-            Copy-Item $src $dst
-            Write-Ok "  Created: $file"
-        } elseif ((Test-Path $src) -and (Test-Path $dst)) {
-            Write-Skip "  Exists, preserved: $file"
-        }
-    }
-
-    # mcp.json: merge missing servers into existing file
-    $mcpSrc = Join-Path $sourceDir "mcp.json"
-    $mcpDst = Join-Path $targetDir "mcp.json"
-    if ((Test-Path $mcpSrc) -and !(Test-Path $mcpDst)) {
-        Copy-Item $mcpSrc $mcpDst
-        Write-Ok "  Created: mcp.json"
-    } elseif ((Test-Path $mcpSrc) -and (Test-Path $mcpDst)) {
-        try {
-            $srcJson = Get-Content $mcpSrc -Raw | ConvertFrom-Json
-            $dstJson = Get-Content $mcpDst -Raw | ConvertFrom-Json
-            $added = 0
-            foreach ($server in $srcJson.mcpServers.PSObject.Properties) {
-                if (-not $dstJson.mcpServers.PSObject.Properties[$server.Name]) {
-                    $dstJson.mcpServers | Add-Member -NotePropertyName $server.Name -NotePropertyValue $server.Value
-                    $added++
-                }
-            }
-            if ($added -gt 0) {
-                $jsonOut = $dstJson | ConvertTo-Json -Depth 100
-                [System.IO.File]::WriteAllText($mcpDst, $jsonOut, [System.Text.UTF8Encoding]::new($false))
-                Write-Ok "  mcp.json: $added new server(s) merged"
-            } else {
-                Write-Skip "  mcp.json: all servers already present"
-            }
-        } catch {
-            Write-Warn "  mcp.json merge failed: $($_.Exception.Message). Preserved existing."
-        }
-    }
-
-    # Copy profiles that do not exist
-    $srcProfiles = Join-Path $sourceDir "profiles"
-    $dstProfiles = Join-Path $targetDir "profiles"
-    if (Test-Path $srcProfiles) {
-        $added = 0
-        Get-ChildItem $srcProfiles -Filter "*.json" | ForEach-Object {
-            $dst = Join-Path $dstProfiles $_.Name
-            if (!(Test-Path $dst)) {
-                Copy-Item $_.FullName $dst
-                $added++
-            }
-        }
-        Write-Ok "  Profiles: $added new added"
-    }
-
-    # Copy prompts that do not exist
-    $srcPrompts = Join-Path $sourceDir "prompts"
-    $dstPrompts = Join-Path $targetDir "prompts"
-    if (Test-Path $srcPrompts) {
-        Get-ChildItem $srcPrompts | ForEach-Object {
-            $dst = Join-Path $dstPrompts $_.Name
-            if (!(Test-Path $dst)) {
-                Copy-Item $_.FullName $dst
-            }
-        }
-        Write-Ok "  Prompts copied"
-    }
-
-    # Deploy AGENTS.md (only if not already present)
-    $agentsMdSrc = Join-Path $sourceDir "AGENTS.md"
-    $agentsMdDst = Join-Path $targetDir "AGENTS.md"
-    if (-not (Test-Path $agentsMdDst)) {
-        if (Test-Path $agentsMdSrc) {
-            Copy-Item $agentsMdSrc $agentsMdDst
-            Write-Ok "  AGENTS.md deployed"
-        }
-    } else {
-        Write-Skip "  AGENTS.md already exists (preserved)"
-    }
-
-    # Deploy skills (modular on-demand instructions)
-    $skillsSrc = Join-Path $sourceDir "skills"
-    $skillsDst = Join-Path $targetDir "skills"
-    if (Test-Path $skillsSrc) {
-        if (-not (Test-Path $skillsDst)) { New-Item -ItemType Directory -Path $skillsDst -Force | Out-Null }
-        foreach ($d in Get-ChildItem $skillsSrc -Directory) {
-            $dst = Join-Path $skillsDst $d.Name
-            if (-not (Test-Path $dst)) {
-                Copy-Item $d.FullName $dst -Recurse
-            }
-        }
-        $count = (Get-ChildItem $skillsDst -Directory).Count
-        Write-Ok "  Skills deployed ($count skills)"
-    }
-}
-
-function Register-ContextKeeper {
-    Write-Info "Registering context-keeper MCP server in opencode.json..."
-
-    $opencodeJson = Join-Path $ConfigDir "opencode.json"
-    $cliDir = Join-Path $ConfigDir "cli"
-    $contextKeeperPath = Join-Path $cliDir "src\mcp\context-keeper.ts"
-    $openCodeMajor = Get-OpenCodeMajorVersion
-
-    if ((Test-Path $opencodeJson) -and ((Get-Item $opencodeJson -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Write-Warn "Refusing to write symlinked opencode.json: $opencodeJson"
-        return
-    }
-
-    # Verify context-keeper.ts exists
-    if (-not (Test-Path $contextKeeperPath)) {
-        Write-Warn "context-keeper.ts not found at: $contextKeeperPath"
-        Write-Warn "Skipping MCP registration. Run 'opencode-jce update' to fix."
-        return
-    }
-
-    # Normalize path for JSON (forward slashes)
-    $normalizedPath = $contextKeeperPath -replace "\\", "/"
-
-    try {
-        if (Test-Path $opencodeJson) {
-            try {
-                $config = Get-Content $opencodeJson -Raw | ConvertFrom-Json
-            } catch {
-                Write-Warn "Malformed opencode.json preserved unchanged. Fix it, then rerun installer."
-                return
-            }
-        } else {
-            Write-Info "opencode.json not found. Creating with default MCP servers..."
-            $config = [PSCustomObject]@{
-                '$schema' = "https://opencode.ai/config.json"
-                mcp = [PSCustomObject]@{}
-                lsp = [PSCustomObject]@{}
-            }
-        }
-
-        if ($openCodeMajor -eq 1) {
-            $jcePlugin = "file://$($ConfigDir -replace '\\','/')/cli/src/plugin/index.ts"
-            if (-not $config.plugin) { $config | Add-Member -NotePropertyName "plugin" -NotePropertyValue @() }
-            if (@($config.plugin) -notcontains $jcePlugin) { $config.plugin = @($config.plugin) + $jcePlugin }
-        } else {
-            $jcePlugin = "file://$($ConfigDir -replace '\\','/')/cli"
-            if (-not $config.plugins) { $config | Add-Member -NotePropertyName "plugins" -NotePropertyValue @() }
-            if (@($config.plugins) -notcontains $jcePlugin) { $config.plugins = @($config.plugins) + $jcePlugin }
-        }
-
-        # Ensure mcp section exists
-        if (-not $config.mcp) {
-            $config | Add-Member -NotePropertyName "mcp" -NotePropertyValue ([PSCustomObject]@{})
-        }
-
-        $mcpServers = $config.mcp
-        if ($openCodeMajor -ge 2) {
-            if (-not $config.mcp.PSObject.Properties["servers"]) {
-                $config.mcp | Add-Member -NotePropertyName "servers" -NotePropertyValue ([PSCustomObject]@{})
-            }
-            $mcpServers = $config.mcp.servers
-        }
-
-        $defaults = [ordered]@{
-            "context-keeper" = [PSCustomObject]@{ type = "local"; command = @("bun", "run", $normalizedPath); env = [PSCustomObject]@{ PROJECT_ROOT = '${PROJECT_ROOT}' }; enabled = $true }
-            "context7" = [PSCustomObject]@{ type = "remote"; url = "https://mcp.context7.com/mcp"; enabled = $true }
-            "github-search" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@modelcontextprotocol/server-github"); env = [PSCustomObject]@{ GITHUB_PERSONAL_ACCESS_TOKEN = '${GITHUB_TOKEN}' }; enabled = $true }
-            "memory" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@modelcontextprotocol/server-memory"); enabled = $true }
-            "playwright" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@playwright/mcp@latest"); enabled = $true }
-            "sequential-thinking" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@modelcontextprotocol/server-sequential-thinking"); enabled = $true }
-        }
-
-        if ($openCodeMajor -ge 2) {
-            $defaults = [ordered]@{
-                "context-keeper" = [PSCustomObject]@{ type = "local"; command = @("bun", "run", $normalizedPath); environment = [PSCustomObject]@{ PROJECT_ROOT = '${PROJECT_ROOT}' }; disabled = $false }
-                "context7" = [PSCustomObject]@{ type = "remote"; url = "https://mcp.context7.com/mcp"; disabled = $false }
-                "github-search" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@modelcontextprotocol/server-github"); environment = [PSCustomObject]@{ GITHUB_PERSONAL_ACCESS_TOKEN = '{env:GITHUB_TOKEN}' }; disabled = $false }
-                "memory" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@modelcontextprotocol/server-memory"); disabled = $false }
-                "playwright" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@playwright/mcp@latest"); disabled = $false }
-                "sequential-thinking" = [PSCustomObject]@{ type = "local"; command = @("npx", "-y", "@modelcontextprotocol/server-sequential-thinking"); disabled = $false }
-            }
-        }
-
-        $added = 0
-        foreach ($entry in $defaults.GetEnumerator()) {
-            if (-not $config.mcp.PSObject.Properties[$entry.Key] -and -not $mcpServers.PSObject.Properties[$entry.Key]) {
-                $mcpServers | Add-Member -NotePropertyName $entry.Key -NotePropertyValue $entry.Value
-                $added++
-            }
-        }
-
-        # Write back
-        $jsonOut = $config | ConvertTo-Json -Depth 100
-        [System.IO.File]::WriteAllText($opencodeJson, $jsonOut, [System.Text.UTF8Encoding]::new($false))
-        if ($added -gt 0) {
-            Write-Ok "opencode.json MCP defaults registered ($added added)"
-        } else {
-            Write-Skip "opencode.json MCP defaults already present"
-        }
-    } catch {
-        Write-Warn "Failed to register context-keeper: $($_.Exception.Message)"
-        Write-Info "Add manually to opencode.json: mcp.context-keeper = {type:'local', command:['bun','run','$normalizedPath'], enabled:true}"
-    }
-}
-
-function Register-TuiPlugin {
-    $openCodeMajor = Get-OpenCodeMajorVersion
-    $tuiConfigName = $(if ($openCodeMajor -eq 1) { "tui.json" } else { "cli.json" })
-    Write-Info "Registering JCE TUI plugin in $tuiConfigName..."
-
-    $tuiJson = Join-Path $ConfigDir $tuiConfigName
-    $tuiPluginFile = Join-Path $ConfigDir "cli\src\plugin\tui.tsx"
-    $tuiPlugin = $(if ($openCodeMajor -eq 1) { "file://$($ConfigDir -replace '\\','/')/cli/src/plugin/tui.tsx" } else { "file://$($ConfigDir -replace '\\','/')/cli" })
-
-    # Validate TUI plugin file exists
-    if (-not (Test-Path $tuiPluginFile)) {
-        Write-Warn "TUI plugin file not found: $tuiPluginFile"
-        Write-Info "Token Savings TUI will not be registered. Run 'opencode-jce update' after install."
-        return
-    }
-
-    try {
-        if (Test-Path $tuiJson) {
-            try {
-                $config = Get-Content $tuiJson -Raw | ConvertFrom-Json
-            } catch {
-                $backupPath = "$tuiJson.invalid-$(Get-Date -Format 'yyyy-MM-ddTHH-mm-ss')"
-                Move-Item $tuiJson $backupPath -Force
-                Write-Warn "Malformed $tuiConfigName backed up to $backupPath and rebuilt."
-                $config = [PSCustomObject]@{}
-            }
-        } else {
-            $config = [PSCustomObject]@{}
-        }
-
-        if ($openCodeMajor -eq 1) {
-            if (-not $config.PSObject.Properties['$schema']) { $config | Add-Member -NotePropertyName '$schema' -NotePropertyValue "https://opencode.ai/tui.json" }
-            if (-not $config.plugin) { $config | Add-Member -NotePropertyName "plugin" -NotePropertyValue @() }
-            if (@($config.plugin) -notcontains $tuiPlugin) { $config.plugin = @($config.plugin) + $tuiPlugin }
-            if (-not $config.plugin_enabled) { $config | Add-Member -NotePropertyName "plugin_enabled" -NotePropertyValue ([PSCustomObject]@{}) }
-            if (-not $config.plugin_enabled.PSObject.Properties["opencode-jce-token-savings"]) {
-                $config.plugin_enabled | Add-Member -NotePropertyName "opencode-jce-token-savings" -NotePropertyValue $true
-            }
-        } else {
-            if (-not $config.PSObject.Properties['$schema']) { $config | Add-Member -NotePropertyName '$schema' -NotePropertyValue "https://opencode.ai/v2/cli.json" }
-            if (-not $config.plugins) { $config | Add-Member -NotePropertyName "plugins" -NotePropertyValue @() }
-            if (@($config.plugins) -notcontains $tuiPlugin) { $config.plugins = @($config.plugins) + $tuiPlugin }
-        }
-
-        $jsonOut = $config | ConvertTo-Json -Depth 100
-        [System.IO.File]::WriteAllText($tuiJson, $jsonOut, [System.Text.UTF8Encoding]::new($false))
-        Write-Ok "$tuiConfigName JCE plugin registered"
-    } catch {
-        Write-Warn "Failed to register Token Savings TUI plugin: $($_.Exception.Message)"
-        Write-Info "Add manually to ${tuiConfigName}: $tuiPlugin"
-        Write-Info "Run 'opencode-jce update' after install to retry."
-    }
-}
-
-# API keys are managed by OpenCode CLI directly - no need to configure here
-
-function Install-McpPackages {
-    Write-Host ""
-    Write-Info "Pre-downloading MCP server packages..."
-
-    if (-not (Test-Command "npm")) {
-        Write-Warn "npm not found. MCP packages will download on first use."
-        Write-Info "Install Node.js for pre-caching: winget install -e --id OpenJS.NodeJS.LTS"
-        return
-    }
-
-    Write-Info "This ensures MCP servers start instantly in OpenCode."
-    Write-Host ""
-
-    $mcpPackages = @(
-        "@modelcontextprotocol/server-github",
-        "@modelcontextprotocol/server-memory",
-        "@playwright/mcp@latest",
-        "@modelcontextprotocol/server-sequential-thinking"
-    )
-
-    $cachedCount = 0
-    $failedCount = 0
-
-    foreach ($pkg in $mcpPackages) {
-        $shortName = ($pkg -split "/")[-1]
-        Write-Host "  Caching $shortName... " -NoNewline
-
-        try {
-            $prevEA = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            # Use npm cache add to download without executing
-            npm cache add $pkg 2>$null | Out-Null
-            $ErrorActionPreference = $prevEA
-
-            Write-Host "[OK]" -ForegroundColor Green
-            $cachedCount++
-        } catch {
-            Write-Host "[WARN]" -ForegroundColor Yellow
-            $failedCount++
-        }
-    }
-
-    Write-Host ""
-    if ($cachedCount -gt 0) {
-        Write-Ok "$cachedCount MCP package(s) pre-cached."
-    }
-    if ($failedCount -gt 0) {
-        Write-Warn "$failedCount package(s) could not be cached. They will download on first use."
-    }
+    $mergeScript = Join-Path $targetDir "cli\scripts\merge-config.ts"
+    $ErrorActionPreference = "Continue"
+    $output = & bun run $mergeScript $sourceDir $targetDir 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Configuration merge failed (exit $LASTEXITCODE): $($output -join [Environment]::NewLine)" }
 }
 
 function Install-LspServers {
@@ -1027,8 +624,8 @@ function Install-LspServers {
     Write-Host "  Or enter numbers:  1,2,4" -ForegroundColor Yellow
     Write-Host ""
 
-    if ([Console]::IsInputRedirected) {
-        Write-Warn "Non-interactive mode detected (piped install)."
+    if (-not (Test-InteractiveConsole)) {
+        Write-Warn "Non-interactive mode detected."
         Write-Info "Skipping LSP installation. Merging any already-installed LSPs..."
         Merge-LspToOpenCodeConfig
         return
@@ -1144,13 +741,15 @@ function Merge-LspToOpenCodeConfig {
     }
 }
 
-function Write-Summary {
+function Write-Summary($openCode) {
     Write-Host ""
     Write-Host "====================================================" -ForegroundColor Green
     Write-Host "       OpenCode JCE - Installed!" -ForegroundColor Green
     Write-Host "====================================================" -ForegroundColor Green
 
-    if ($GitStatus -eq "installed") {
+    if (Test-Path Env:OPENCODE_JCE_INSTALL_SOURCE_DIR) {
+        Write-Host "  [INFO] Source       - explicit checkout" -ForegroundColor Yellow
+    } elseif ($GitStatus -eq "installed") {
         Write-Host "  [OK] Git            - installed" -ForegroundColor Green
     } else {
         Write-Host "  [OK] Git            - already present" -ForegroundColor Green
@@ -1162,153 +761,66 @@ function Write-Summary {
         Write-Host "  [OK] Bun            - already present" -ForegroundColor Green
     }
 
-    if ($OpenCodeStatus -eq "installed") {
-        Write-Host "  [OK] OpenCode CLI   - installed" -ForegroundColor Green
-    } else {
-        Write-Host "  [OK] OpenCode CLI   - already present" -ForegroundColor Green
-    }
-
-    Write-Host "  [OK] 42 AI Agents   - configured" -ForegroundColor Green
-    Write-Host "  [OK] AGENTS.md      - global AI instructions" -ForegroundColor Green
-    Write-Host "  [OK] 81 Skills      - on-demand workflows" -ForegroundColor Green
-    Write-Host "  [OK] 19 Profiles    - ready" -ForegroundColor Green
-    Write-Host "  [OK] 6 MCP Tools    - cached & ready" -ForegroundColor Green
-    Write-Host "  [OK] OpenCode V$($env:OPENCODE_JCE_OPENCODE_MAJOR) config - agents active" -ForegroundColor Green
+    Write-Host "  [OK] OpenCode CLI   - $($openCode.Name): $($openCode.Version)" -ForegroundColor Green
+    Write-Host "  [OK] OpenCode V$($openCode.Major) config merged" -ForegroundColor Green
+    Write-Host "  [INFO] MCP runtime connectivity not checked" -ForegroundColor Yellow
     if ($LspInstalled -gt 0) {
         Write-Host "  [OK] LSP Servers    - $LspInstalled installed" -ForegroundColor Green
-    } else {
-        Write-Host "  [OK] 28 LSP Servers - configured" -ForegroundColor Green
     }
     Write-Host "====================================================" -ForegroundColor Green
     Write-Host ""
-    Write-Host "  Get started:  opencode" -ForegroundColor White
+    Write-Host "  Get started:  $($openCode.Name)" -ForegroundColor White
     Write-Host "  Manage:       opencode-jce --help" -ForegroundColor White
     Write-Host ""
 
-    if ($BunStatus -eq "installed" -or $OpenCodeStatus -eq "installed") {
+    if ($BunStatus -eq "installed") {
         Write-Warn "You may need to restart PowerShell for PATH changes to take effect."
     }
 
-    if ($CliInstallFailed) {
-        Write-Host ""
-        Write-Host "  [WARN] opencode-jce CLI install failed. Config was deployed but CLI is not available." -ForegroundColor Yellow
-        Write-Host "         Re-run the installer or install manually." -ForegroundColor Yellow
-        exit 1
+}
+
+function Select-OpenCodeVersion {
+    $requested = $env:OPENCODE_JCE_OPENCODE_MAJOR
+    if ($requested -and $requested -notin @("1", "2")) { throw "OPENCODE_JCE_OPENCODE_MAJOR must be 1 or 2." }
+    if (-not $requested -and (Test-InteractiveConsole)) {
+        $choice = Read-Host "OpenCode major [1/2/d (detect)]"
+        if ($choice -in @("1", "2")) { $requested = $choice }
+        elseif ($choice -and $choice -ne "d") { throw "Invalid selection. Choose 1, 2, or d." }
     }
+    return (Find-OpenCodeCli $requested)
 }
 
 # --- Main ---
-
-if ($PSVersionTable.PSVersion.Major -lt 5) {
-    Write-Host "[FAIL] PowerShell 5.1+ required. Current: $($PSVersionTable.PSVersion)" -ForegroundColor Red
-    exit 1
-}
+if ($PSVersionTable.PSVersion -lt [version]"5.1") { Write-Err "PowerShell 5.1+ required. Current: $($PSVersionTable.PSVersion)" }
 
 Write-Banner
-
-# --- Version Selection (V1 vs V2) ---
-# The user must explicitly choose which OpenCode major version they are using.
-# This prevents cross-version config contamination that causes agents to disappear
-# and MCP/plugin shapes to mismatch.
-function Select-OpenCodeVersion {
-    Write-Host ""
-    Write-Host "====================================================" -ForegroundColor Cyan
-    Write-Host "       OpenCode Version Selection" -ForegroundColor Cyan
-    Write-Host "====================================================" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "  Which version of OpenCode are you using?" -ForegroundColor White
-    Write-Host ""
-    Write-Host "  [1] OpenCode V1 (legacy @opencode-ai/cli)" -ForegroundColor White
-    Write-Host "      - Uses: agent (singular), plugin (singular), flat mcp, env/enabled" -ForegroundColor DarkGray
-    Write-Host "      - Config: tui.json" -ForegroundColor DarkGray
-    Write-Host ""
-    Write-Host "  [2] OpenCode V2 (new @opencode/plugin API)" -ForegroundColor White -NoNewline
-    Write-Host " (Recommended)" -ForegroundColor Green
-    Write-Host "      - Uses: agents (plural), plugins (plural), mcp.servers, environment/disabled" -ForegroundColor DarkGray
-    Write-Host "      - Config: cli.json" -ForegroundColor DarkGray
-    Write-Host ""
-    Write-Host "  [d] Auto-detect (detect from installed opencode --version)" -ForegroundColor DarkGray
-    Write-Host ""
-
-    # Check for non-interactive mode (stdin redirected or not a terminal)
-    $nonInteractive = $false
-    try { $nonInteractive = [Console]::IsInputRedirected } catch { $nonInteractive = $true }
-    if (-not $nonInteractive) {
-        try { $nonInteractive = -not $Host.UI.RawUI.KeyAvailable } catch { $nonInteractive = $true }
-    }
-    if ($nonInteractive) {
-        # Non-interactive: try auto-detect, default to V2
-        $detected = Get-OpenCodeMajorVersion
-        if ($detected -eq 1) {
-            Write-Warn "Non-interactive mode. Auto-detected OpenCode V1."
-            $env:OPENCODE_JCE_OPENCODE_MAJOR = "1"
-        } else {
-            Write-Warn "Non-interactive mode. Auto-detected OpenCode V2."
-            $env:OPENCODE_JCE_OPENCODE_MAJOR = "2"
-        }
-        return
-    }
-
-    $choice = Read-Host "  Your choice [1/2/d]"
-
-    switch -Regex ($choice) {
-        "^[1]$" {
-            Write-Ok "Selected: OpenCode V1"
-            $env:OPENCODE_JCE_OPENCODE_MAJOR = "1"
-        }
-        "^[2]$" {
-            Write-Ok "Selected: OpenCode V2"
-            $env:OPENCODE_JCE_OPENCODE_MAJOR = "2"
-        }
-        "^[dD]$" {
-            $detected = Get-OpenCodeMajorVersion
-            if ($detected -eq 1) {
-                Write-Ok "Auto-detected: OpenCode V1"
-            } else {
-                Write-Ok "Auto-detected: OpenCode V2"
-            }
-            $env:OPENCODE_JCE_OPENCODE_MAJOR = "$detected"
-        }
-        default {
-            Write-Warn "Invalid choice. Defaulting to OpenCode V2."
-            $env:OPENCODE_JCE_OPENCODE_MAJOR = "2"
-        }
-    }
-    Write-Host ""
-}
-
-# Auto-detect OpenCode config location FIRST (needed for version detection)
-$ConfigDir = Detect-OpenCodeConfig
-
-# Backup existing config before making changes
-Backup-ExistingConfig $ConfigDir
-
-Write-Info "Config directory: $ConfigDir"
-
-# Version selection after config dir is known (auto-detect uses config files)
-Select-OpenCodeVersion
-
-Write-Info "Target OpenCode version: V$($env:OPENCODE_JCE_OPENCODE_MAJOR)"
-Write-Host ""
-
+$previousMajor = $env:OPENCODE_JCE_OPENCODE_MAJOR
+$previousExitCode = $global:LASTEXITCODE
 try {
-    if (-not (Test-Command "winget")) {
-        Write-Warn "winget not found. Some installations may fail."
-        Write-Info "Get winget from: https://aka.ms/getwinget"
+    $openCode = Select-OpenCodeVersion
+    $env:OPENCODE_JCE_OPENCODE_MAJOR = $openCode.Major
+    $ConfigDir = Detect-OpenCodeConfig
+    Write-Info "Using $($openCode.Name): $($openCode.Version)"
+    Write-Info "Config directory: $ConfigDir"
+    if (-not (Test-Path Env:OPENCODE_JCE_INSTALL_SOURCE_DIR)) {
+        Install-Git
     }
-    Install-Git
     Install-Bun
-    Install-OpenCode
-    Write-Host ""
     Deploy-Config
-    Register-ContextKeeper
-    Register-TuiPlugin
-    Install-McpPackages
-    Install-LspServers
-    Write-Summary
+    if (Test-InteractiveConsole) {
+        try {
+            $factoryDir = Join-Path $ConfigDir "factory-jce"
+            Invoke-NativeCommand "bun" @("run", (Join-Path $ConfigDir "cli\src\index.ts"), "--", "factory", "export", "--output", $factoryDir, "--clean", "--sync-personal")
+            Write-Ok "Factory Droid plugin package exported to: $factoryDir"
+            Install-FactoryDroidPlugin $factoryDir
+        } catch { Write-Warn "Factory Droid export failed. Run 'opencode-jce factory export' after install. $($_.Exception.Message)" }
+        Install-LspServers
+    } else { Write-Info "Non-interactive mode: skipped optional Factory Droid and LSP installation." }
+    Write-Summary $openCode
 } finally {
-    # Cleanup temp directory regardless of success or failure
-    if ($TempDir -and (Test-Path $TempDir)) {
-        Remove-Item $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    $env:OPENCODE_JCE_OPENCODE_MAJOR = $previousMajor
+    $global:LASTEXITCODE = $previousExitCode
+    if (-not (Test-Path Env:OPENCODE_JCE_INSTALL_SOURCE_DIR) -and (Test-Path -LiteralPath $TempDir)) {
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

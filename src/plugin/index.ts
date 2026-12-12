@@ -1,12 +1,14 @@
 // Refactored (audit-2026-06-13): pure helpers extracted to src/plugin/hooks/plugin-helpers.ts.
-import type { Plugin as LegacyPlugin, Hooks } from "@opencode-ai/plugin";
-import { Plugin } from "@opencode/plugin";
-import { z } from "zod";
+import { tool as legacyTool, type Plugin as LegacyPlugin, type Hooks } from "@opencode-ai/plugin";
+import { Model, Plugin, Provider } from "@opencode/plugin";
+import type { Result as V2ToolResult } from "@opencode/plugin/promise/tool";
 import { appendFileSync, mkdirSync } from "fs";
 import { join } from "path";
 import { BackgroundManager } from "./background/manager.js";
 import { buildDispatchTool, buildStatusTool, buildCollectTool } from "./tools/dispatch.js";
 import { buildAgentConfigs } from "./config.js";
+import { buildJceAgents } from "../lib/opencode-json-template.js";
+import { loadJcePluginSettings } from "./lib/settings.js";
 import { analyzeCommentDensity, COMMENT_WARNING, stripLineNumberPrefixes } from "./hooks/comment-checker.js";
 import { looksLikeCompletionClaim, looksLikeStopEarlyOrConfirmation, shouldWarnForMissingVerification, VERIFICATION_WARNING } from "./hooks/jce-worker-guard.js";
 import { shouldEnforceContinuation, detectPrematureStop, CONTINUATION_PROMPT } from "./hooks/todo-enforcer.js";
@@ -70,12 +72,11 @@ import {
 } from "./hooks/plugin-helpers.js";
 
 
-const jcePlugin: LegacyPlugin = async (input) => {
-  const { client } = input;
+async function buildHooks({ client, directory, worktree }: Pick<Parameters<LegacyPlugin>[0], "client" | "directory" | "worktree">,
+  agents = buildAgentConfigs()): Promise<Hooks> {
   const chineseTranslator = buildChineseTranslator(client);
   const manager = new BackgroundManager({ maxConcurrency: 5 });
-  const agents = buildAgentConfigs();
-  const projectRoot = input.directory || input.worktree || process.cwd();
+  const projectRoot = directory || worktree || process.cwd();
   let projectContextEnsured = false;
   // `loadedMemory` is the live snapshot the plugin reads from for project-memory
   // injection. It is intentionally `let` (not `const`) so a new top-level session
@@ -688,7 +689,7 @@ const jcePlugin: LegacyPlugin = async (input) => {
       withErrorBoundary(() => {
         const modelLimit = (_input as any)?.model?.limit?.context;
         const resolved = resolveContextLimit(modelLimit);
-        if (resolved.known) cachedContextLimit = resolved.limit;
+        cachedContextLimit = resolved.known ? resolved.limit : 0;
       }, undefined, orchestrationLogger);
       // Fallback new-session detection: if the `session.created` event was missed
       // (or this hook fires first), detect a session switch via sessionID here.
@@ -1099,7 +1100,7 @@ const jcePlugin: LegacyPlugin = async (input) => {
   };
 
   return hooks;
-};
+}
 
 function contentText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -1113,7 +1114,8 @@ function contentText(content: unknown): string {
 function createV2ClientAdapter(ctx: Plugin.Context) {
   return {
     session: {
-      create: async (request: any = {}) => ctx.session.create(request.body ?? request),
+      create: async (request: { body?: { parentID?: string } } = {}) =>
+        ctx.session.create({ ...request.body, location: { directory: ctx.location.directory } }),
       prompt: async (request: any) => {
         const sessionID = request?.path?.id ?? request?.params?.id ?? request?.sessionID;
         const body = request?.body ?? request;
@@ -1124,62 +1126,94 @@ function createV2ClientAdapter(ctx: Plugin.Context) {
         if (body?.model) await ctx.session.switchModel({ sessionID, model: { providerID: body.model.providerID, id: body.model.modelID ?? body.model.id } });
         await ctx.session.prompt({ sessionID, text });
         await ctx.session.wait({ sessionID });
-        const messages = await ctx.session.context({ sessionID });
-        const assistant = [...messages].reverse().find((message: any) => message?.type === "assistant") as any;
-        return { text: contentText(assistant?.content), parts: assistant?.content ?? [] };
+        const messages = (await ctx.session.context({ sessionID })).toSorted((a, b) => a.time.created - b.time.created);
+        const assistant = messages.findLast((message) => message.type === "assistant");
+        if (assistant?.error) throw new Error(assistant.error.message);
+        const lastInput = messages.findLastIndex((message) => message.type === "user");
+        const response = messages.slice(lastInput + 1).findLast(
+          (message) => message.type === "assistant" && contentText(message.content).trim().length > 0,
+        );
+        const textResult = response?.type === "assistant" ? contentText(response.content) : "";
+        if (!textResult) throw new Error("OpenCode returned no assistant text for the delegated task");
+        return { text: textResult };
       },
     },
   };
 }
 
-function legacyToolResultText(result: any): string {
+function legacyToolResultText(result: V2ToolResult): string {
   return contentText(result?.content) || (typeof result?.output === "string" ? result.output : "");
 }
 
 async function setupV2(ctx: Plugin.Context) {
   const client = createV2ClientAdapter(ctx);
-  const hooks = await jcePlugin({
-    client: client as any,
-    project: ctx.location.project as any,
+  const configured = buildAgentConfigs(false);
+  const hooks = await buildHooks({
+    client: client as unknown as Parameters<LegacyPlugin>[0]["client"],
     directory: ctx.location.directory,
     worktree: ctx.location.project.canonical,
-    serverUrl: new URL("http://127.0.0.1"),
-    $: undefined as any,
-    experimental_workspace: { register() {} },
-  } as any);
+  }, configured);
 
+  const defaults = buildJceAgents(configured, 2);
   await ctx.agent.transform((editor) => {
-    const configured = buildAgentConfigs();
     for (const [id, config] of Object.entries(configured)) {
-      if (!editor.get(id)) continue;
-      editor.update(id, (agent: any) => {
+      if (editor.get(id)) continue;
+      editor.update(id, (agent) => {
+        const { description, mode } = defaults[id]!;
+        agent.description = description;
+        agent.mode = mode;
         agent.system = config.systemPrompt;
-        if (config.model) {
-          const separator = config.model.indexOf("/");
-          if (separator > 0) agent.model = { providerID: config.model.slice(0, separator), id: config.model.slice(separator + 1) };
-        }
       });
     }
   });
 
+  // Resolve overrides per request so TUI changes take effect without reloading plugins.
+  await ctx.session.hook("experimental.model.resolve", async (event) => {
+    if (event.kind !== "primary" || !Object.hasOwn(configured, event.agent)) return;
+    const model = loadJcePluginSettings().agents[event.agent];
+    const match = typeof model === "string" ? /^([^\s/]+)\/(\S+)$/.exec(model) : null;
+    if (match && (match[1] !== event.model.providerID || match[2] !== event.model.id)) {
+      const [, providerID, id] = match;
+      const { data } = await ctx.model.list({ location: ctx.location, types: ["chat"] });
+      if (data.some((entry) => entry.providerID === providerID && entry.id === id)) {
+        event.model = { providerID: Provider.ID.make(providerID!), id: Model.ID.make(id!) };
+      }
+    }
+  });
+
   await ctx.tool.transform((editor) => {
-    for (const [name, definition] of Object.entries(hooks.tool ?? {}) as Array<[string, any]>) {
+    for (const [name, definition] of Object.entries(hooks.tool ?? {})) {
+      // Convert with the same Zod instance that built the legacy fields. A
+      // mixed-version schema is rejected by the V2 tool registry.
+      const schema = legacyTool.schema.object(definition.args);
       editor.add({
         name,
         description: definition.description,
-        input: z.object(definition.args ?? {}),
-        async execute(input: unknown, context: any) {
-          const content = await definition.execute(input, {
+        input: legacyTool.schema.toJSONSchema(schema, { io: "input" }),
+        // Existing JCE prompts call these tools by their direct names.
+        options: { codemode: false },
+        async execute(input, context) {
+          const result = await definition.execute(await schema.parseAsync(input), {
             sessionID: context.sessionID,
             messageID: context.messageID,
             agent: context.agent,
             directory: ctx.location.directory,
             worktree: ctx.location.project.canonical,
-            signal: context.signal,
+            get abort() { return context.signal; },
+            metadata: (metadata) => { void context.progress(metadata); },
+            async ask() { throw new Error("Legacy tool permission callback is unavailable in OpenCode V2"); },
           });
-          return { content: typeof content === "string" ? content : JSON.stringify(content) };
+          if (typeof result === "string") return { content: result };
+          const { title, output, metadata, attachments } = result;
+          return {
+            metadata: { title, metadata },
+            content: attachments?.length ? [
+              { type: "text", text: output },
+              ...attachments.map(({ mime, url, filename }) => ({ type: "file" as const, mime, uri: url, name: filename })),
+            ] : output,
+          };
         },
-      } as any);
+      });
     }
   });
 
@@ -1191,31 +1225,57 @@ async function setupV2(ctx: Plugin.Context) {
   });
 
   await ctx.session.hook("context", async (event) => {
-    const originalLength = event.system.length;
-    const output: any = { system: event.system.map((part: any) => part?.text ?? "").filter(Boolean) };
-    await hooks["experimental.chat.system.transform"]?.({ sessionID: event.sessionID, model: event.model } as any, output);
-    for (const text of output.system.slice(originalLength)) event.system.push({ type: "text", text } as any);
+    // V2 passes a model reference, not the model's limits.
+    const { data } = await ctx.model.list({ location: ctx.location, types: ["chat"] }).catch(() => ({ data: [] }));
+    const model = data.find(({ providerID, id }) => providerID === event.model.providerID && id === event.model.id);
+    const output = { system: event.system.map((part) => part.text) };
+    const originalLength = output.system.length;
+    await hooks["experimental.chat.system.transform"]?.({ sessionID: event.sessionID, model } as any, output);
+    for (const text of output.system.slice(originalLength)) event.system.push({ type: "text", text });
   });
 
   await ctx.session.hook("compaction", async (event) => {
     const output: any = { context: [] };
     await hooks["experimental.session.compacting"]?.({ sessionID: event.sessionID } as any, output);
-    for (const text of output.context) event.system.push({ type: "text", text } as any);
+    for (const text of output.context) event.system.push({ type: "text", text });
   });
 
   await ctx.tool.hook("execute.after", async (event) => {
     if (event.status !== "completed") return;
-    const output: any = { output: legacyToolResultText(event.result) };
-    await hooks["tool.execute.after"]?.({ tool: event.tool, args: event.input, sessionID: event.sessionID, messageID: event.messageID } as any, output);
-    event.result = { ...event.result, content: output.output };
+    const text = legacyToolResultText(event.result);
+    const output = { output: text, title: "", metadata: {} };
+    const tool = event.tool === "shell" ? "bash" : event.tool;
+    await hooks["tool.execute.after"]?.({ tool, args: event.input, sessionID: event.sessionID, callID: event.id }, output);
+    if (output.output === text) return;
+    const content = event.result.content;
+    if (Array.isArray(content)) {
+      const parts = content.filter((part) => part.type !== "text");
+      const firstText = content.findIndex((part) => part.type === "text");
+      event.result = { ...event.result, content: [
+        ...parts.slice(0, firstText < 0 ? parts.length : firstText),
+        { type: "text", text: output.output },
+        ...parts.slice(firstText < 0 ? parts.length : firstText),
+      ] };
+    } else {
+      event.result = { ...event.result, content: output.output };
+    }
   });
 
   const controller = new AbortController();
   void (async () => {
     try {
-      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-        const data = (event as any).data ?? {};
-        await hooks.event?.({ event: { type: event.type, properties: { info: data.info ?? data.session ?? data, sessionID: data.sessionID } } } as any);
+      for await (const event of ctx.event.subscribe({
+        types: ["session.created", "session.deleted", "session.status", "session.step.ended"],
+        signal: controller.signal,
+      })) {
+        const { data } = event;
+        if (event.type === "session.created" || event.type === "session.deleted") {
+          await hooks.event?.({ event: { type: event.type, properties: { info: { ...data, id: data.sessionID } } } } as any);
+        } else if (event.type === "session.status" && event.data.status.type === "idle") {
+          await hooks.event?.({ event: { type: "session.idle", properties: { sessionID: event.data.sessionID } } });
+        } else if (event.type === "session.step.ended") {
+          await hooks.event?.({ event: { type: "message.updated", properties: { info: { role: "assistant", tokens: event.data.tokens } } } } as any);
+        }
       }
     } catch (error) {
       if (!controller.signal.aborted) console.error("opencode-jce event subscription failed", error);
@@ -1228,7 +1288,7 @@ async function setupV2(ctx: Plugin.Context) {
 const pluginModule = {
   ...Plugin.define({ id: "opencode-jce", setup: setupV2 }),
   // Temporary V1 compatibility. Remove after OpenCode 1 support window closes.
-  server: jcePlugin,
+  server: (input: Parameters<LegacyPlugin>[0]) => buildHooks(input),
 };
 
 export default pluginModule;

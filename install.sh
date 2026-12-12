@@ -3,16 +3,16 @@ set -euo pipefail
 
 # ═══════════════════════════════════════════════════════════════
 # OpenCode JCE — Installer
-# One command to install everything you need for OpenCode CLI
+# Install JCE for an existing OpenCode CLI.
 # ═══════════════════════════════════════════════════════════════
 
-VERSION="3.10.0"
+VERSION="3.10.1"
 REPO_URL="https://github.com/JCETools-Petra/JCE-Opencode-Tools.git"
-TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opencode-jce-install.XXXXXXXXXX")"
-# CONFIG_DIR is set by detect_opencode_config() in main()
-
-# Cleanup on exit/interrupt
-trap '[ -n "$TEMP_DIR" ] && [ -d "$TEMP_DIR" ] && rm -rf "$TEMP_DIR" 2>/dev/null' EXIT INT TERM
+TEMP_DIR=""
+INSTALL_WORK_DIR=""
+CONFIG_BACKUP=""
+SHIM_STAGE_DIR=""
+INSTALL_PENDING=0
 
 # Colors
 RED='\033[0;31m'
@@ -24,9 +24,6 @@ NC='\033[0m' # No Color
 BOLD='\033[1m'
 
 # Status tracking
-GIT_STATUS="skip"
-BUN_STATUS="skip"
-OPENCODE_STATUS="skip"
 LSP_INSTALLED=0
 
 # ─── Helper Functions ─────────────────────────────────────────
@@ -36,7 +33,7 @@ print_banner() {
     echo "╔══════════════════════════════════════════╗"
     echo "║      OpenCode JCE Installer v${VERSION}     ║"
     echo "╠══════════════════════════════════════════╣"
-    echo "║  Installing: Git, Bun, OpenCode CLI     ║"
+    echo "║  Requires a matching OpenCode CLI       ║"
     echo "║  Configuring: Agents, Profiles, MCP, LSP║"
     echo "╚══════════════════════════════════════════╝"
     echo -e "${NC}"
@@ -82,14 +79,14 @@ ensure_fish_bun_path() {
         return
     fi
 
-    mkdir -p "$fish_config_dir"
-    touch "$fish_config"
+    mkdir -p "$fish_config_dir" || return 1
+    touch "$fish_config" || return 1
 
     if grep -Fq "$marker" "$fish_config" || grep -Fq "set -gx PATH \"$bun_bin\" \$PATH" "$fish_config"; then
         return
     fi
 
-    cat >> "$fish_config" <<EOF
+    cat >> "$fish_config" <<EOF || return 1
 
 $marker
 if not contains "$bun_bin" \$PATH
@@ -100,58 +97,84 @@ EOF
 }
 
 detect_opencode_config() {
-    info "Detecting OpenCode config directory..."
-
-    # Candidate paths in priority order
-    local candidates=()
-
-    # 1. XDG_CONFIG_HOME (if set)
-    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-        candidates+=("${XDG_CONFIG_HOME}/opencode")
-    fi
-
-    # 2. ~/.config/opencode (standard on all platforms)
-    candidates+=("$HOME/.config/opencode")
-
-    # 3. macOS: ~/Library/Application Support/opencode (some tools use this)
-    if [ "$(uname -s)" = "Darwin" ]; then
-        candidates+=("$HOME/Library/Application Support/opencode")
-    fi
-
-    # Search for existing OpenCode config (opencode.json is the marker)
-    for path in "${candidates[@]}"; do
-        if [ -f "$path/opencode.json" ]; then
-            success "Found OpenCode config at: $path"
-            CONFIG_DIR="$path"
-            return
-        fi
-    done
-
-    # Default: ~/.config/opencode/ (OpenCode standard)
     CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
-    info "No existing config found. Using default: $CONFIG_DIR"
+    [[ "$CONFIG_DIR" = /* ]] || error "OpenCode config directory must be absolute: $CONFIG_DIR"
+    # Normalize lexical aliases before checking path ancestors and checkout overlap.
+    local rest="${CONFIG_DIR#/}" part normalized=""
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        if [ "$rest" = "$part" ]; then rest=""; else rest="${rest#*/}"; fi
+        case "$part" in
+            ''|.) ;;
+            ..) error "OpenCode config path must not contain '..': $CONFIG_DIR" ;;
+            *) normalized="$normalized/$part" ;;
+        esac
+    done
+    CONFIG_DIR="$normalized"
 }
 
 backup_existing_config() {
-    if [ ! -d "$CONFIG_DIR" ]; then return; fi
-
-    # Check if there's anything worth backing up
-    if ! find "$CONFIG_DIR" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then return; fi
+    if [ ! -d "$CONFIG_DIR" ]; then return 0; fi
 
     local timestamp
     timestamp=$(date +%Y-%m-%d_%H%M%S)
     local backup_dir="${CONFIG_DIR}.backup.${timestamp}"
     local backup_index=1
-    while [ -e "$backup_dir" ]; do
+    while [ -e "$backup_dir" ] || [ -L "$backup_dir" ]; do
         backup_dir="${CONFIG_DIR}.backup.${timestamp}.${backup_index}"
         backup_index=$((backup_index + 1))
     done
 
     info "Backing up existing config to: $backup_dir"
-    if cp -r "$CONFIG_DIR" "$backup_dir" 2>/dev/null; then
-        success "Backup created: $backup_dir"
-    else
+    local entry
+    mkdir -m 700 "$backup_dir" || error "Could not create config backup directory."
+    # Move the old CLI into the backup at activation instead of copying dependencies.
+    if ! (
+        shopt -s dotglob nullglob
+        for entry in "$CONFIG_DIR"/*; do
+            [ "${entry##*/}" != cli ] || continue
+            cp -pPR "$entry" "$backup_dir/" || exit 1
+        done
+    ); then
         error "Backup failed. Aborting to protect existing config."
+    fi
+    CONFIG_BACKUP="$backup_dir"
+    success "Config snapshot created: $backup_dir"
+}
+
+cleanup_install() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM
+    if [ "$INSTALL_PENDING" = 1 ]; then
+        # The atomic shim rename is the commit point. Until then the old shim is untouched.
+        if [ -e "$SHIM_STAGE_DIR/opencode-jce" ]; then
+            if ! rollback_config; then
+                warn "Automatic rollback failed. Recovery files: $INSTALL_WORK_DIR ${CONFIG_BACKUP:-}"
+                INSTALL_WORK_DIR=""
+            else
+                warn "Installation rolled back; existing shims untouched."
+            fi
+        fi
+        [ "$status" -ne 0 ] || status=1
+    fi
+    local dir
+    for dir in "$SHIM_STAGE_DIR" "$INSTALL_WORK_DIR" "$TEMP_DIR"; do
+        [ -z "$dir" ] || rm -rf "$dir" || warn "Could not remove temporary directory: $dir"
+    done
+    exit "$status"
+}
+
+rollback_config() {
+    if [ -n "$CONFIG_BACKUP" ] && [ ! -e "$CONFIG_BACKUP/cli" ] && [ -d "$CONFIG_DIR/cli" ] && [ -d "$INSTALL_WORK_DIR/cli" ]; then
+        # The original CLI move failed; no merge or config mutation has run.
+        return 0
+    fi
+    if [ -e "$CONFIG_DIR" ]; then
+        mv "$CONFIG_DIR" "$INSTALL_WORK_DIR/failed-config" || return 1
+    fi
+    if [ -n "$CONFIG_BACKUP" ]; then
+        mv "$CONFIG_BACKUP" "$CONFIG_DIR" || return 1
     fi
 }
 
@@ -201,16 +224,17 @@ detect_package_manager() {
 
 verify_jce_cli_payload() {
     local dir="$1"
-    local manifest="$TEMP_DIR/config/cli-payload.txt"
+    local manifest="$dir/config/cli-payload.txt"
     [ -f "$manifest" ] || error "CLI payload manifest missing: $manifest"
     local missing=()
     local file
     while IFS= read -r file || [ -n "$file" ]; do
+        file="${file%$'\r'}"
         [ -n "$file" ] || continue
         case "$file" in \#*) continue ;; esac
         [ -f "$dir/$file" ] || missing+=("$file")
     done < "$manifest"
-    if [ "${#missing[@]}" -gt 0 ]; then
+    if [ -n "${missing[*]:-}" ]; then
         error "CLI payload is incomplete; missing: ${missing[*]}"
     fi
 }
@@ -233,9 +257,12 @@ terminate_stale_opencode_processes() {
             pids+=("$pid")
         fi
     done < <(ps -axo pid=,ppid=,command= 2>/dev/null || true)
-    if [ "${#pids[@]}" -gt 0 ]; then
-        kill -TERM "${pids[@]}" 2>/dev/null || true
-        warn "Stopped ${#pids[@]} stale OpenCode process(es) so the updated plugin/CLI is loaded next run."
+    if [ -n "${pids[*]:-}" ]; then
+        if kill -TERM "${pids[@]}" 2>/dev/null; then
+            info "Requested shutdown of ${#pids[@]} stale OpenCode process(es)."
+        else
+            warn "Some stale OpenCode processes may still be running. Restart OpenCode to reload JCE."
+        fi
     fi
 }
 
@@ -243,10 +270,10 @@ terminate_stale_opencode_processes() {
 
 install_git() {
     info "Checking Git..."
-    if command -v git &>/dev/null; then
-        local ver=$(git --version | awk '{print $3}')
-        skip "Git v${ver} already installed"
-        GIT_STATUS="skip"
+    local ver
+    if ver=$(git --version 2>/dev/null); then
+        ver="${ver##* }"
+        skip "Git ($ver) already installed"
         return
     fi
 
@@ -258,19 +285,15 @@ install_git() {
         pacman) sudo pacman -S --noconfirm git;;
         none)
             if [ "$OS" = "macos" ]; then
-                info "Installing Xcode Command Line Tools (includes Git)..."
-                xcode-select --install 2>/dev/null || true
-                warn "Please complete the Xcode CLT installation popup, then re-run this script."
-                exit 0
+                error "Git is unavailable. Run 'xcode-select --install', complete setup, then rerun this installer."
             else
                 error "No package manager found. Please install Git manually."
             fi
             ;;
     esac
 
-    if command -v git &>/dev/null; then
+    if git --version &>/dev/null; then
         success "Git installed: $(git --version | awk '{print $3}')"
-        GIT_STATUS="installed"
     else
         error "Git installation failed"
     fi
@@ -279,9 +302,9 @@ install_git() {
 install_bun() {
     info "Checking Bun..."
     if command -v bun &>/dev/null; then
-        local ver=$(bun --version)
+        local ver
+        ver=$(bun --version) || error "Bun is on PATH but could not report its version."
         skip "Bun v${ver} already installed"
-        BUN_STATUS="skip"
         return
     fi
 
@@ -290,417 +313,131 @@ install_bun() {
     fi
 
     info "Installing Bun..."
-    local bun_installer="${TEMP_DIR}.bun-install.sh"
+    local bun_installer="${TEMP_DIR}/bun-install.sh"
     curl -fsSL https://bun.sh/install -o "$bun_installer"
     bash "$bun_installer"
 
     # Source the updated profile to get bun in PATH
     export BUN_INSTALL="${HOME}/.bun"
     export PATH="${BUN_INSTALL}/bin:${PATH}"
-    ensure_fish_bun_path
 
     if command -v bun &>/dev/null; then
         success "Bun installed: v$(bun --version)"
-        BUN_STATUS="installed"
     else
         error "Bun installation failed. Please restart your terminal and re-run."
     fi
 }
 
-install_opencode() {
-    info "Checking OpenCode CLI..."
-    if command -v opencode &>/dev/null; then
-        skip "OpenCode CLI already installed"
-        OPENCODE_STATUS="skip"
-        return
+select_opencode_version() {
+    local requested="${OPENCODE_JCE_OPENCODE_MAJOR:-}" executable output detected
+    case "$requested" in 1|2|"") ;; *) error "OPENCODE_JCE_OPENCODE_MAJOR must be 1 or 2." ;; esac
+    if [ -z "$requested" ] && [ -t 0 ]; then
+        read -rp "OpenCode major [1/2/auto]: " requested || error "No OpenCode major selected."
+        case "$requested" in 1|2) ;; auto|"") requested="" ;; *) error "Choose 1, 2, or auto." ;; esac
     fi
 
-    info "Installing OpenCode CLI..."
-    bun install -g --trust @opencode-ai/cli || true
-    ensure_fish_bun_path
-
-    # Ensure bun global bin is in PATH for the checks below
-    export PATH="${HOME}/.bun/bin:${PATH}"
-
-    if command -v opencode &>/dev/null; then
-        success "OpenCode CLI installed"
-        OPENCODE_STATUS="installed"
-    elif command -v opencode2 &>/dev/null; then
-        # @opencode-ai/cli beta registers the binary as "opencode2".
-        # Create a symlink "opencode" -> "opencode2" for compatibility.
-        local opencode2_path
-        opencode2_path="$(command -v opencode2 2>/dev/null || true)"
-        if [ -n "$opencode2_path" ] && [ -w "$(dirname "$opencode2_path")" ]; then
-            ln -sf "$opencode2_path" "$(dirname "$opencode2_path")/opencode"
-            info "Created 'opencode' symlink -> 'opencode2' for compatibility"
+    local version_pattern='^([Oo]pen[Cc]ode[[:blank:]]+)?v?([12])\.[0-9]+\.[0-9]+([+-][[:alnum:].+-]+)?$'
+    for executable in opencode opencode2; do
+        command -v "$executable" >/dev/null || continue
+        output="$("$executable" --version 2>/dev/null)" || continue
+        output="${output%$'\r'}"
+        [[ "$output" =~ $version_pattern ]] || continue
+        detected="${BASH_REMATCH[2]}"
+        [ "$executable" != opencode2 ] || [ "$detected" = 2 ] || continue
+        if [ -z "$requested" ] || [ "$requested" = "$detected" ]; then
+            OPENCODE_COMMAND="$executable"
+            export OPENCODE_JCE_OPENCODE_MAJOR="$detected"
+            success "Verified $executable --version: $output (OpenCode V$detected)"
+            return
         fi
-        if command -v opencode &>/dev/null; then
-            success "OpenCode CLI installed"
-            OPENCODE_STATUS="installed"
-        else
-            info "OpenCode CLI installed as 'opencode2' (symlink creation failed). Use 'opencode2' command."
-            OPENCODE_STATUS="installed"
-        fi
-    else
-        error "OpenCode CLI installation failed"
-    fi
+        warn "$executable reported $output; requested OpenCode V$requested."
+    done
+    error "No matching OpenCode executable found. Install OpenCode ${requested:+V$requested }from https://opencode.ai/download and put it on PATH, then rerun."
 }
 
-detect_opencode_major() {
-    if [ "${OPENCODE_JCE_OPENCODE_MAJOR:-}" = "1" ] || [ "${OPENCODE_JCE_OPENCODE_MAJOR:-}" = "2" ]; then
-        printf '%s' "$OPENCODE_JCE_OPENCODE_MAJOR"
+load_install_source() {
+    if [ "${OPENCODE_JCE_INSTALL_SOURCE_DIR+x}" = x ]; then
+        local source
+        [ -n "$OPENCODE_JCE_INSTALL_SOURCE_DIR" ] || error "OPENCODE_JCE_INSTALL_SOURCE_DIR is empty."
+        source="$(cd -- "$OPENCODE_JCE_INSTALL_SOURCE_DIR" && pwd -P)" || error "Invalid checkout source directory."
+        [ -f "$source/scripts/merge-config.ts" ] && [ -f "$source/src/index.ts" ] && [ -f "$source/config/cli-payload.txt" ] \
+            || error "Checkout source has no JCE installer payload: $source"
+        case "$CONFIG_DIR/" in "$source/"*) error "Install config target overlaps checkout source." ;; esac
+        case "$source/" in "$CONFIG_DIR/"*) error "Checkout source overlaps install config target." ;; esac
+        case "$HOME/.bun/bin/" in "$source/"*) error "Bun shim target overlaps checkout source." ;; esac
+        info "Using explicit checkout source: $source"
+        SOURCE_DIR="$source"
         return
     fi
-    local output major
-    output="$(opencode --version 2>/dev/null || true)"
-    major="$(printf '%s' "$output" | sed -nE 's/.*(^|[[:space:]v])([0-9]+)(\..*)?$/\2/p' | head -1)"
-    if [ -n "$major" ]; then
-        [ "$major" -ge 2 ] && printf '2' || printf '1'
-        return
-    fi
-    [ -f "${CONFIG_DIR}/cli.json" ] && printf '2' && return
-    [ -f "${CONFIG_DIR}/tui.json" ] && printf '1' && return
-    printf '2'
-}
 
-download_repo_tarball() {
-    local archive="${TEMP_DIR}.tar.gz"
-    local extract_dir="${TEMP_DIR}.extract"
-
-    rm -rf "$archive" "$extract_dir"
-    mkdir -p "$extract_dir"
-    if [ "${OPENCODE_JCE_ALLOW_UNVERIFIED_TARBALL:-}" != "1" ]; then
-        return 1
-    fi
-    warn "Using unverified release tarball fallback because OPENCODE_JCE_ALLOW_UNVERIFIED_TARBALL=1. Prefer git clone/tag verification."
-    curl -fsSL "https://github.com/JCETools-Petra/JCE-Opencode-Tools/archive/refs/tags/v${VERSION}.tar.gz" -o "$archive" || return 1
-    tar -xzf "$archive" -C "$extract_dir" || return 1
-
-    local extracted
-    extracted=$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d -print -quit)
-    [ -n "$extracted" ] || return 1
-    case "$(basename "$extracted")" in
-        JCE-Opencode-Tools-*) ;;
-        *) return 1 ;;
-    esac
-    [ -f "$extracted/package.json" ] || return 1
-    [ -f "$extracted/src/index.ts" ] || return 1
-    [ -d "$extracted/config" ] || return 1
-    mv "$extracted" "$TEMP_DIR" || return 1
-    rm -rf "$archive" "$extract_dir"
-}
-
-deploy_config() {
-    info "Deploying configuration..."
-
-    [ ! -L "$CONFIG_DIR" ] || error "Refusing to install through symlinked config directory: $CONFIG_DIR"
-
-    # Install immutable release tag and verify its commit before writing config.
-    rm -rf "$TEMP_DIR"
+    install_git
+    info "Fetching JCE release v${VERSION}..."
     local release_sha actual_sha
     release_sha="$(git ls-remote "$REPO_URL" "refs/tags/v${VERSION}^{}" "refs/tags/v${VERSION}" 2>/dev/null | awk '/\^\{\}$/ {print $1; found=1} !found && $2 !~ /\^\{\}$/ {fallback=$1} END {if (!found) print fallback}' | tail -n1)"
     [ -n "$release_sha" ] || error "Release tag v${VERSION} has no resolvable commit SHA; refusing unverified install."
-    git clone --depth 1 --branch "v${VERSION}" "$REPO_URL" "$TEMP_DIR" 2>/dev/null || error "Failed to clone release v${VERSION}."
-    actual_sha="$(git -C "$TEMP_DIR" rev-parse HEAD 2>/dev/null || true)"
+    local release_dir="$TEMP_DIR/release"
+    git clone --depth 1 --branch "v${VERSION}" "$REPO_URL" "$release_dir" || error "Failed to clone release v${VERSION}."
+    actual_sha="$(git -C "$release_dir" rev-parse HEAD)"
     [ "$actual_sha" = "$release_sha" ] || error "Release integrity check failed for v${VERSION}."
+    SOURCE_DIR="$release_dir"
+}
 
-    # Ensure config directory exists
-    mkdir -p "$CONFIG_DIR"
-    mkdir -p "$CONFIG_DIR/profiles"
-
-    # Merge configuration (preserves existing settings)
-    info "Merging configuration (preserving existing settings)..."
-    if ! bun run "$TEMP_DIR/scripts/merge-config.ts" "$TEMP_DIR/config" "$CONFIG_DIR" 2>/dev/null; then
-        warn "merge-config.ts failed. Falling back to manual copy..."
-        # Fallback: copy config files that don't exist
-        for f in agents.json mcp.json lsp.json fallback.json; do
-            if [ -f "$TEMP_DIR/config/$f" ] && [ ! -f "$CONFIG_DIR/$f" ]; then
-                cp "$TEMP_DIR/config/$f" "$CONFIG_DIR/$f"
-                success "  Created: $f"
-            elif [ -f "$CONFIG_DIR/$f" ]; then
-                skip "  Exists, preserved: $f"
-            fi
-        done
-        # Copy profiles that don't exist
-        if [ -d "$TEMP_DIR/config/profiles" ]; then
-            mkdir -p "$CONFIG_DIR/profiles"
-            for f in "$TEMP_DIR/config/profiles"/*.json; do
-                [ -f "$f" ] || continue
-                fname=$(basename "$f")
-                if [ ! -f "$CONFIG_DIR/profiles/$fname" ]; then
-                    cp "$f" "$CONFIG_DIR/profiles/$fname"
-                fi
-            done
-            success "  Profiles copied"
-        fi
-        # Copy prompts that don't exist
-        if [ -d "$TEMP_DIR/config/prompts" ]; then
-            mkdir -p "$CONFIG_DIR/prompts"
-            for f in "$TEMP_DIR/config/prompts"/*; do
-                [ -f "$f" ] || continue
-                fname=$(basename "$f")
-                if [ ! -f "$CONFIG_DIR/prompts/$fname" ]; then
-                    cp "$f" "$CONFIG_DIR/prompts/$fname"
-                fi
-            done
-            success "  Prompts copied"
-        fi
-        # Copy AGENTS.md if not present (fallback)
-        if [ -f "$TEMP_DIR/config/AGENTS.md" ] && [ ! -f "$CONFIG_DIR/AGENTS.md" ]; then
-            cp "$TEMP_DIR/config/AGENTS.md" "$CONFIG_DIR/AGENTS.md"
-            success "  AGENTS.md deployed"
-        fi
-        # Copy skills that don't exist (fallback)
-        if [ -d "$TEMP_DIR/config/skills" ]; then
-            mkdir -p "$CONFIG_DIR/skills"
-            for d in "$TEMP_DIR/config/skills"/*/; do
-                [ -d "$d" ] || continue
-                dname=$(basename "$d")
-                if [ ! -d "$CONFIG_DIR/skills/$dname" ]; then
-                    cp -r "$d" "$CONFIG_DIR/skills/$dname"
-                fi
-            done
-            success "  Skills deployed"
-        fi
-    fi
-
-    # Deploy AGENTS.md (only if not already present)
-    if [ ! -f "$CONFIG_DIR/AGENTS.md" ] && [ -f "$TEMP_DIR/config/AGENTS.md" ]; then
-        cp "$TEMP_DIR/config/AGENTS.md" "$CONFIG_DIR/AGENTS.md"
-        success "AGENTS.md deployed"
-    elif [ -f "$CONFIG_DIR/AGENTS.md" ]; then
-        skip "AGENTS.md already exists (preserved)"
-    fi
-
-    # Deploy skills (modular on-demand instructions)
-    SKILLS_SRC="$TEMP_DIR/config/skills"
-    SKILLS_DST="$CONFIG_DIR/skills"
-    if [ -d "$SKILLS_SRC" ]; then
-        mkdir -p "$SKILLS_DST"
-        for d in "$SKILLS_SRC"/*/; do
-            [ -d "$d" ] || continue
-            dname=$(basename "$d")
-            if [ ! -d "$SKILLS_DST/$dname" ]; then
-                cp -r "$d" "$SKILLS_DST/$dname"
-            fi
-        done
-        local skill_count
-        skill_count=$(find "$SKILLS_DST" -name "SKILL.md" 2>/dev/null | wc -l | tr -d ' ')
-        success "Skills deployed ($skill_count skills)"
-    fi
-
-    success "Configuration deployed to: ${CONFIG_DIR}"
-
-    # Install opencode-jce CLI globally
-    info "Installing opencode-jce CLI..."
-
-    # Copy CLI source only (no node_modules). Recursive copy of node_modules can fail
-    # on Windows MAX_PATH and wastes I/O. Install deps in staging with bun instead.
+deploy_config() {
+    local bun_bin="$HOME/.bun/bin" lock_name
     local install_dir="${CONFIG_DIR}/cli"
-    local staging_dir="${CONFIG_DIR}/.cli-install-new"
-    local backup_dir="${CONFIG_DIR}/.cli-install-backup"
-    rm -rf "$staging_dir" "$backup_dir"
+    [ ! -L "$CONFIG_DIR" ] && { [ ! -e "$CONFIG_DIR" ] || [ -d "$CONFIG_DIR" ]; } \
+        || error "Config target is not a regular directory: $CONFIG_DIR"
+    [ ! -L "$install_dir" ] && { [ ! -e "$install_dir" ] || [ -d "$install_dir" ]; } \
+        || error "CLI target is not a regular directory: $install_dir"
+
+    info "Staging JCE payload and dependencies..."
+    INSTALL_WORK_DIR="$(mktemp -d "${CONFIG_DIR}.install.XXXXXXXXXX")"
+    local staging_dir="$INSTALL_WORK_DIR/cli"
     mkdir -p "$staging_dir"
-    cp -r "$TEMP_DIR/src" "$staging_dir/src"
-    cp -r "$TEMP_DIR/schemas" "$staging_dir/schemas"
-    cp -r "$TEMP_DIR/config" "$staging_dir/config"
-    [ -d "$TEMP_DIR/scripts" ] && cp -r "$TEMP_DIR/scripts" "$staging_dir/scripts"
-    cp "$TEMP_DIR/package.json" "$staging_dir/"
-    cp "$TEMP_DIR/tsconfig.json" "$staging_dir/"
+    cp -pPR "$SOURCE_DIR/src" "$SOURCE_DIR/schemas" "$SOURCE_DIR/config" "$SOURCE_DIR/scripts" "$staging_dir/"
+    cp -p "$SOURCE_DIR/package.json" "$SOURCE_DIR/tsconfig.json" "$staging_dir/"
     for lock_name in bun.lock bun.lockb package-lock.json; do
-        [ -f "$TEMP_DIR/$lock_name" ] && cp "$TEMP_DIR/$lock_name" "$staging_dir/"
+        if [ -f "$SOURCE_DIR/$lock_name" ]; then cp -p "$SOURCE_DIR/$lock_name" "$staging_dir/"; fi
     done
     verify_jce_cli_payload "$staging_dir"
-    if ! (cd "$staging_dir" && bun install --ignore-scripts) 2>/dev/null; then
+    if ! (cd "$staging_dir" && bun install --ignore-scripts); then
         error "bun install --ignore-scripts failed in CLI staging directory"
     fi
     if [ ! -d "$staging_dir/node_modules" ]; then
         error "CLI staging missing node_modules after bun install"
     fi
-    if [ -d "$install_dir" ]; then
-        mv "$install_dir" "$backup_dir"
-    fi
-    if mv "$staging_dir" "$install_dir"; then
-        rm -rf "$backup_dir"
-    else
-        [ -d "$backup_dir" ] && mv "$backup_dir" "$install_dir"
-        error "Could not install CLI source; previous CLI restored"
-    fi
-    success "CLI source copied to: $install_dir"
+    bun run "$staging_dir/src/index.ts" --version || error "Staged JCE CLI could not start."
 
-    # Install a stable shim that points to the persistent CLI folder.
-    local bun_bin="${HOME}/.bun/bin"
+    # Prepare the shim on the same filesystem as its final destination.
     mkdir -p "$bun_bin"
-    rm -f "$bun_bin/opencode-jce.cmd" "$bun_bin/opencode-jce.exe" "$bun_bin/opencode-jce.bunx"
-    local npm_bin="$(npm bin -g 2>/dev/null || true)"
-    if [ -n "$npm_bin" ] && [ "$npm_bin" != "$bun_bin" ]; then
-        rm -f "$npm_bin/opencode-jce" "$npm_bin/opencode-jce.cmd" "$npm_bin/opencode-jce.exe" "$npm_bin/opencode-jce.bunx"
-    fi
-    cat > "$bun_bin/opencode-jce" <<EOF
-#!/usr/bin/env sh
-exec bun run "$install_dir/src/index.ts" "\$@"
-EOF
-    chmod 755 "$bun_bin/opencode-jce"
-    export PATH="$bun_bin:$PATH"
-    ensure_fish_bun_path
+    [ ! -d "$bun_bin/opencode-jce" ] || error "Shim target is a directory: $bun_bin/opencode-jce"
+    SHIM_STAGE_DIR="$(mktemp -d "$bun_bin/.opencode-jce.install.XXXXXXXXXX")"
+    printf '#!/usr/bin/env bash\nexec bun run %q "$@"\n' "$install_dir/src/index.ts" > "$SHIM_STAGE_DIR/opencode-jce"
+    chmod 755 "$SHIM_STAGE_DIR/opencode-jce"
 
-    if command -v opencode-jce &>/dev/null; then
-        success "opencode-jce CLI installed globally"
-        opencode-jce factory export --output "${CONFIG_DIR}/factory-jce" --clean --sync-personal \
-            && success "Factory Droid plugin package exported to: ${CONFIG_DIR}/factory-jce" \
-            && offer_factory_droid_install "${CONFIG_DIR}/factory-jce" \
-            || warn "Factory Droid export failed. Run 'opencode-jce factory export' after install."
+    backup_existing_config
+    INSTALL_PENDING=1
+    mkdir -p "$CONFIG_DIR"
+    if [ -d "$install_dir" ]; then mv "$install_dir" "$CONFIG_BACKUP/cli"; fi
+    mv "$staging_dir" "$install_dir" || error "Could not activate staged CLI."
+    # Run the shared merge against the final directory so generated paths are correct.
+    bun run "$install_dir/scripts/merge-config.ts" "$install_dir/config" "$CONFIG_DIR" \
+        || error "OpenCode V${OPENCODE_JCE_OPENCODE_MAJOR} config merge failed; no manual fallback."
+    "$SHIM_STAGE_DIR/opencode-jce" --version || error "Activated JCE CLI could not start."
+    [ ! -d "$bun_bin/opencode-jce" ] && mv -f "$SHIM_STAGE_DIR/opencode-jce" "$bun_bin/opencode-jce" \
+        || error "Could not activate JCE shim."
+    INSTALL_PENDING=0
+    export PATH="$bun_bin:$PATH"
+    success "Configuration and CLI installed at: $CONFIG_DIR"
+
+    ensure_fish_bun_path || warn "Could not configure Fish PATH. Add $bun_bin to PATH manually."
+    if "$bun_bin/opencode-jce" factory export --output "$CONFIG_DIR/factory-jce" --clean --sync-personal; then
+        success "Factory Droid plugin package exported to: $CONFIG_DIR/factory-jce"
+        offer_factory_droid_install "$CONFIG_DIR/factory-jce"
     else
-        warn "opencode-jce installed. Add $bun_bin to PATH or restart your terminal."
-        bun run "$install_dir/src/index.ts" factory export --output "${CONFIG_DIR}/factory-jce" --clean --sync-personal \
-            && success "Factory Droid plugin package exported to: ${CONFIG_DIR}/factory-jce" \
-            && offer_factory_droid_install "${CONFIG_DIR}/factory-jce" \
-            || warn "Factory Droid export failed. Run 'opencode-jce factory export' after install."
+        warn "Factory Droid export failed. Run 'opencode-jce factory export' after install."
     fi
     terminate_stale_opencode_processes
-
-    # Cleanup
-    rm -rf "$TEMP_DIR"
-}
-
-register_context_keeper() {
-    info "Registering context-keeper MCP server in opencode.json..."
-
-    local opencode_json="${CONFIG_DIR}/opencode.json"
-    local cli_dir="${CONFIG_DIR}/cli"
-    local context_keeper_path="${cli_dir}/src/mcp/context-keeper.ts"
-    local opencode_major
-    opencode_major="$(detect_opencode_major)"
-
-    # Verify context-keeper.ts exists
-    if [ ! -f "$context_keeper_path" ]; then
-        warn "context-keeper.ts not found at: $context_keeper_path"
-        warn "Skipping MCP registration. Run 'opencode-jce update' to fix."
-        return
-    fi
-
-    OPENCODE_JSON="$opencode_json" CLI_DIR="$cli_dir" OPENCODE_MAJOR="$opencode_major" bun -e '
-import fs from "fs";
-import path from "path";
-const opencodeJson = process.env.OPENCODE_JSON;
-const cliDir = process.env.CLI_DIR;
-const configDir = path.dirname(opencodeJson);
-const contextKeeperPath = path.join(cliDir, "src", "mcp", "context-keeper.ts").replace(/\\/g, "/");
-const major = process.env.OPENCODE_MAJOR === "1" ? 1 : 2;
-const pluginPath = major === 1
-  ? `file://${path.join(cliDir, "src", "plugin", "index.ts").replace(/\\/g, "/")}`
-  : `file://${cliDir.replace(/\\/g, "/")}`;
-const defaults = {
-  "context-keeper": { type: "local", command: ["bun", "run", contextKeeperPath], env: { PROJECT_ROOT: "${PROJECT_ROOT}" }, enabled: true },
-  "context7": { type: "remote", url: "https://mcp.context7.com/mcp", enabled: true },
-  "github-search": { type: "local", command: ["npx", "-y", "@modelcontextprotocol/server-github"], env: { GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}" }, enabled: true },
-  "memory": { type: "local", command: ["npx", "-y", "@modelcontextprotocol/server-memory"], enabled: true },
-  "playwright": { type: "local", command: ["npx", "-y", "@playwright/mcp@latest"], enabled: true },
-  "sequential-thinking": { type: "local", command: ["npx", "-y", "@modelcontextprotocol/server-sequential-thinking"], enabled: true }
-};
-const nativeDefaults = Object.fromEntries(Object.entries(defaults).map(([id, value]) => {
-  const { env, enabled, ...server } = value;
-  return [id, {
-    ...server,
-    ...(env ? { environment: Object.fromEntries(Object.entries(env).map(([key, entry]) => [key, entry === "${GITHUB_TOKEN}" ? "{env:GITHUB_TOKEN}" : entry])) } : {}),
-    disabled: !enabled
-  }];
-}));
-let config = { "$schema": "https://opencode.ai/config.json", mcp: {}, lsp: {} };
-if (fs.existsSync(opencodeJson)) {
-  if (fs.lstatSync(opencodeJson).isSymbolicLink()) throw new Error("Refusing to write symlinked opencode.json");
-  try {
-    config = JSON.parse(fs.readFileSync(opencodeJson, "utf8"));
-  } catch {
-    throw new Error("Refusing to rebuild malformed opencode.json");
-  }
-}
-const pluginKey = major === 1 ? "plugin" : "plugins";
-if (!Array.isArray(config[pluginKey])) config[pluginKey] = [];
-if (!config[pluginKey].includes(pluginPath)) config[pluginKey].push(pluginPath);
-if (!config.mcp || typeof config.mcp !== "object") config.mcp = {};
-const servers = major === 1 ? config.mcp : (config.mcp.servers ??= {});
-const selectedDefaults = major === 1 ? defaults : nativeDefaults;
-let added = 0;
-for (const [key, value] of Object.entries(selectedDefaults)) {
-  if (!(key in config.mcp) && !(key in servers)) { servers[key] = value; added++; }
-}
-fs.writeFileSync(opencodeJson, JSON.stringify(config, null, 2) + "\n");
-console.log(added);
-' 2>/dev/null && success "opencode.json MCP defaults registered" \
-    || warn "Failed to register MCP defaults. Run 'opencode-jce doctor --fix' after install."
-}
-
-register_tui_plugin() {
-    local opencode_major tui_config_name
-    opencode_major="$(detect_opencode_major)"
-    [ "$opencode_major" = "1" ] && tui_config_name="tui.json" || tui_config_name="cli.json"
-    info "Registering JCE TUI plugin in ${tui_config_name}..."
-
-    local tui_json="${CONFIG_DIR}/${tui_config_name}"
-    local cli_dir="${CONFIG_DIR}/cli"
-    local tui_plugin_file="${cli_dir}/src/plugin/tui.tsx"
-
-    # Validate TUI plugin file exists
-    if [ ! -f "$tui_plugin_file" ]; then
-        warn "TUI plugin file not found: $tui_plugin_file"
-        warn "Token Savings TUI will not be registered. Run 'opencode-jce update' after install."
-        return
-    fi
-
-    # Validate Bun is available
-    if ! command -v bun &>/dev/null; then
-        warn "Bun not found. Cannot register TUI plugin."
-        warn "Run 'opencode-jce update' after install to retry."
-        return
-    fi
-
-    local error_log="/tmp/tui-register-$$.log"
-    TUI_JSON="$tui_json" CLI_DIR="$cli_dir" OPENCODE_MAJOR="$opencode_major" bun -e '
-import fs from "fs";
-import path from "path";
-const tuiJson = process.env.TUI_JSON;
-const cliDir = process.env.CLI_DIR;
-const major = process.env.OPENCODE_MAJOR === "1" ? 1 : 2;
-const pluginPath = major === 1
-  ? `file://${path.join(cliDir, "src", "plugin", "tui.tsx").replace(/\\/g, "/")}`
-  : `file://${cliDir.replace(/\\/g, "/")}`;
-let config = major === 1
-  ? { "$schema": "https://opencode.ai/tui.json", plugin: [], plugin_enabled: {} }
-  : { "$schema": "https://opencode.ai/v2/cli.json", plugins: [] };
-if (fs.existsSync(tuiJson)) {
-  try {
-    config = JSON.parse(fs.readFileSync(tuiJson, "utf8"));
-  } catch (e) {
-    const backup = `${tuiJson}.invalid-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`;
-    fs.renameSync(tuiJson, backup);
-    console.error(`Malformed ${major === 1 ? "tui.json" : "cli.json"} backed up to ${backup}`);
-  }
-}
-if (!config || typeof config !== "object" || Array.isArray(config)) config = {};
-if (!config["$schema"]) config["$schema"] = major === 1 ? "https://opencode.ai/tui.json" : "https://opencode.ai/v2/cli.json";
-const pluginKey = major === 1 ? "plugin" : "plugins";
-if (!Array.isArray(config[pluginKey])) config[pluginKey] = [];
-if (!config[pluginKey].includes(pluginPath)) config[pluginKey].push(pluginPath);
-if (major === 1) {
-  if (!config.plugin_enabled || typeof config.plugin_enabled !== "object" || Array.isArray(config.plugin_enabled)) config.plugin_enabled = {};
-  if (!("opencode-jce-token-savings" in config.plugin_enabled)) config.plugin_enabled["opencode-jce-token-savings"] = true;
-}
-fs.writeFileSync(tuiJson, JSON.stringify(config, null, 2) + "\n");
-' 2>"$error_log"
-    
-    if [ $? -eq 0 ]; then
-        success "${tui_config_name} JCE plugin registered"
-        rm -f "$error_log"
-    else
-        warn "Failed to register Token Savings TUI plugin."
-        if [ -s "$error_log" ]; then
-            warn "Error details:"
-            sed 's/^/  /' "$error_log" | head -10
-        fi
-        warn "Run 'opencode-jce update' after install to retry."
-        rm -f "$error_log"
-    fi
 }
 
 # API keys are managed by OpenCode CLI directly - no setup needed here
@@ -710,13 +447,9 @@ precache_mcp_packages() {
     info "Pre-downloading MCP server packages..."
 
     if ! command -v npm &>/dev/null; then
-        warn "npm not found. MCP packages will download on first use."
-        info "Install Node.js for pre-caching: curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt install -y nodejs"
+        warn "npm not found; skipping MCP package cache. npm-backed MCP servers may require Node.js/npm on PATH."
         return
     fi
-
-    info "This ensures MCP servers start instantly in OpenCode."
-    echo ""
 
     # List of MCP packages to pre-cache (npm package names)
     local -a MCP_PACKAGES=(
@@ -748,7 +481,7 @@ precache_mcp_packages() {
         success "$cached_count MCP package(s) pre-cached."
     fi
     if [ "$failed_count" -gt 0 ]; then
-        warn "$failed_count package(s) could not be cached. They will download on first use."
+        warn "$failed_count MCP package(s) could not be cached. They may require downloads on first use."
     fi
 }
 
@@ -1196,9 +929,7 @@ select_and_install_lsp() {
         echo -e "  ${CYAN}opencode-jce setup${NC}          # interactive setup wizard"
         echo -e "  ${CYAN}opencode-jce setup --merge-lsp${NC}  # auto-detect installed LSPs"
         echo ""
-        info "Skipping LSP installation. Merging any already-installed LSPs..."
-        # Still merge whatever LSPs are already installed on the system
-        merge_lsp_to_opencode_config
+        info "Skipping LSP installation. Initial config merge already detected installed LSPs."
         return
     fi
 
@@ -1223,8 +954,6 @@ select_and_install_lsp() {
             ;;
         [sS]|"")
             info "Skipping LSP installation."
-            # Still merge any LSPs already in PATH
-            merge_lsp_to_opencode_config
             return
             ;;
         *)
@@ -1254,9 +983,8 @@ select_and_install_lsp() {
             ;;
     esac
 
-    if [ ${#selected[@]} -eq 0 ]; then
+    if [ -z "${selected[*]:-}" ]; then
         info "No new LSP servers to install."
-        merge_lsp_to_opencode_config
         return
     fi
 
@@ -1308,249 +1036,25 @@ select_and_install_lsp() {
 
 merge_lsp_to_opencode_config() {
     info "Merging LSP config into opencode.json..."
-
-    # Try opencode-jce CLI first
-    if command -v opencode-jce &>/dev/null; then
-        if opencode-jce setup --merge-lsp 2>/dev/null; then
-            success "LSP servers merged into opencode.json (via opencode-jce)"
-            return
-        fi
-    fi
-
-    # Fallback: directly write LSP entries to opencode.json
-    # This ensures LSP config is always written, even without opencode-jce in PATH
-    info "Using direct merge fallback..."
-
-    local opencode_json="${CONFIG_DIR}/opencode.json"
-    local lsp_json="${CONFIG_DIR}/lsp.json"
-
-    # Need lsp.json as source of truth
-    if [ ! -f "$lsp_json" ]; then
-        warn "lsp.json not found in ${CONFIG_DIR}. Cannot merge LSP config."
-        return
-    fi
-
-    # Detect which LSP commands are actually installed
-    # Use bun to reliably parse JSON and check installed commands
-    local installed_json
-    installed_json=$(LSP_JSON_PATH="$lsp_json" bun -e '
-import fs from "fs";
-import { execFileSync } from "child_process";
-const lsp = JSON.parse(fs.readFileSync(process.env.LSP_JSON_PATH, "utf8"));
-const installed = [];
-for (const [key, entry] of Object.entries(lsp.lsp || {})) {
-    try {
-        if (!/^[\\w@./+:-]+$/.test(entry.command)) continue;
-        execFileSync("which", [entry.command], { stdio: "ignore" });
-        installed.push(key);
-    } catch {}
-}
-console.log(installed.join(" "));
-' 2>/dev/null || true)
-
-    if [ -z "$installed_json" ]; then
-        info "Could not detect installed LSP servers. Nothing to merge."
-        return
-    fi
-
-    local -a installed_lsps=($installed_json)
-
-    if [ ${#installed_lsps[@]} -eq 0 ]; then
-        info "No LSP servers found in PATH. Nothing to merge."
-        return
-    fi
-
-    info "Found ${#installed_lsps[@]} LSP server(s) in PATH: ${installed_lsps[*]}"
-
-    # Build LSP section for opencode.json using bun (reliable JSON manipulation)
-    # If bun is available, use it for proper JSON merge
-    if command -v bun &>/dev/null; then
-        OPENCODE_JSON_PATH="$opencode_json" LSP_JSON_PATH="$lsp_json" INSTALLED_LSPS="${installed_lsps[*]}" bun -e "
-import fs from 'fs';
-const path = process.env.OPENCODE_JSON_PATH;
-const lspPath = process.env.LSP_JSON_PATH;
-const installed = process.env.INSTALLED_LSPS.split(' ').filter(Boolean);
-
-// Load or create opencode.json
-let config = {};
-if (fs.existsSync(path)) {
-    if (fs.lstatSync(path).isSymbolicLink()) throw new Error('Refusing to write symlinked opencode.json');
-    try {
-        config = JSON.parse(fs.readFileSync(path, 'utf8'));
-    } catch {
-        throw new Error('Refusing to rebuild malformed opencode.json');
-    }
-}
-
-// Load lsp.json
-let lspData = {};
-try { lspData = JSON.parse(fs.readFileSync(lspPath, 'utf8')); } catch { process.exit(1); }
-
-// Initialize lsp section
-if (!config.lsp) config.lsp = {};
-
-let added = 0;
-for (const key of installed) {
-    if (config.lsp[key]) continue; // already configured
-    const entry = lspData.lsp?.[key];
-    if (!entry) continue;
-
-    // Build opencode.json LSP format
-    const cmdArray = [entry.command, ...entry.args];
-    const extensions = (entry.filetypes || []).map(ft => {
-        const extMap = {
-            python: ['.py', '.pyi'], typescript: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
-            javascript: ['.js', '.jsx', '.mjs', '.cjs'], rust: ['.rs'], go: ['.go'],
-            dockerfile: ['.dockerfile'], sql: ['.sql'], java: ['.java'],
-            c: ['.c', '.h'], cpp: ['.cpp', '.hpp', '.cc', '.cxx'], objc: ['.m', '.mm'],
-            php: ['.php'], ruby: ['.rb'], csharp: ['.cs'],
-            bash: ['.sh', '.bash'], sh: ['.sh'], zsh: ['.zsh'],
-            yaml: ['.yaml', '.yml'], yml: ['.yaml', '.yml'],
-            html: ['.html', '.htm'], htm: ['.html', '.htm'],
-            css: ['.css'], scss: ['.scss'], less: ['.less'],
-            kotlin: ['.kt', '.kts'], dart: ['.dart'], lua: ['.lua'],
-            svelte: ['.svelte'], vue: ['.vue'],
-            terraform: ['.tf', '.tfvars'], hcl: ['.hcl'],
-            zig: ['.zig'], markdown: ['.md'], toml: ['.toml'],
-            graphql: ['.graphql', '.gql'], gql: ['.graphql', '.gql'],
-            elixir: ['.ex', '.exs'], eelixir: ['.eex', '.heex'],
-            scala: ['.scala', '.sbt'], sbt: ['.sbt'],
-            typescriptreact: ['.tsx'], javascriptreact: ['.jsx'],
-        };
-        return extMap[ft] || [];
-    }).flat();
-
-    // Deduplicate extensions
-    const uniqueExts = [...new Set(extensions)];
-
-    config.lsp[key] = {
-        command: cmdArray,
-        extensions: uniqueExts
-    };
-    added++;
-}
-
-fs.writeFileSync(path, JSON.stringify(config, null, 2));
-console.log('Added ' + added + ' LSP server(s) to opencode.json');
-" 2>/dev/null && success "LSP servers merged into opencode.json (direct)" \
-          || warn "Failed to merge LSP config. Run 'opencode-jce setup --merge-lsp' after restarting terminal."
+    if "$HOME/.bun/bin/opencode-jce" setup --merge-lsp; then
+        success "LSP servers merged into opencode.json."
     else
-        warn "bun not available for JSON merge. Run 'opencode-jce setup --merge-lsp' after restarting terminal."
+        warn "LSP merge failed. Run 'opencode-jce setup --merge-lsp' manually; no direct config fallback was used."
     fi
 }
 
 print_summary() {
     echo ""
-    echo -e "${GREEN}"
-    echo "╔══════════════════════════════════════════╗"
-    echo "║     OpenCode JCE — Installed! 🎉        ║"
-    echo "╠══════════════════════════════════════════╣"
-
-    if [ "$GIT_STATUS" = "installed" ]; then
-        echo "║ ✅ Git            — installed            ║"
-    else
-        echo "║ ✅ Git            — already present      ║"
-    fi
-
-    if [ "$BUN_STATUS" = "installed" ]; then
-        echo "║ ✅ Bun            — installed            ║"
-    else
-        echo "║ ✅ Bun            — already present      ║"
-    fi
-
-    if [ "$OPENCODE_STATUS" = "installed" ]; then
-        echo "║ ✅ OpenCode CLI   — installed            ║"
-    else
-        echo "║ ✅ OpenCode CLI   — already present      ║"
-    fi
-
-    echo "║ ✅ 42 AI Agents   — configured           ║"
-    echo "║ ✅ AGENTS.md      — global AI instructions ║"
-    echo "║ ✅ 81 Skills      — on-demand workflows  ║"
-    echo "║ ✅ 19 Profiles    — ready                ║"
-    echo "║ ✅ 6 MCP Servers  — cached & ready        ║"
+    success "OpenCode JCE installed for OpenCode V${OPENCODE_JCE_OPENCODE_MAJOR}."
+    info "MCP configuration merged; server startup and connections were not checked."
     if [ "$LSP_INSTALLED" -gt 0 ]; then
-        echo "║ ✅ LSP Servers    — ${LSP_INSTALLED} installed             ║"
-    else
-        echo "║ ✅ LSP Settings   — configured           ║"
+        info "${LSP_INSTALLED} LSP install command(s) succeeded."
     fi
-    echo "╠══════════════════════════════════════════╣"
-    echo "║                                          ║"
-    echo -e "║  OpenCode version: ${BOLD}V${OPENCODE_JCE_OPENCODE_MAJOR}${NC}                  ║"
-    echo "║  Get started:  opencode                  ║"
-    echo "║                                          ║"
-    echo "╚══════════════════════════════════════════╝"
-    echo -e "${NC}"
-
-    if [ "$BUN_STATUS" = "installed" ] || [ "$OPENCODE_STATUS" = "installed" ]; then
-        warn "You may need to restart your terminal or run:"
-        echo "  source ~/.bashrc  (or ~/.zshrc)"
-    fi
+    info "Start OpenCode with: $OPENCODE_COMMAND"
+    info "If opencode-jce is not on PATH, add $HOME/.bun/bin or restart your terminal."
 }
 
 # ─── Main ─────────────────────────────────────────────────────
-
-select_opencode_version() {
-    echo -e "${CYAN}╔══════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║       OpenCode Version Selection         ║${NC}"
-    echo -e "${CYAN}╠══════════════════════════════════════════╣${NC}"
-    echo -e "${CYAN}║                                          ║${NC}"
-    echo -e "${CYAN}║${NC}  Which version of OpenCode are you using?${NC}"
-    echo -e "${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}  ${BOLD}1${NC}${CYAN}) OpenCode V1 (legacy @opencode-ai/cli)   ${NC}"
-    echo -e "${CYAN}║${NC}     agent (singular), plugin, flat mcp      ${NC}"
-    echo -e "${CYAN}║${NC}     Config: tui.json                        ${NC}"
-    echo -e "${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}  ${BOLD}2${NC}${CYAN}) OpenCode V2 (new @opencode/plugin)    ${NC} ${GREEN}(Recommended)${NC}"
-    echo -e "${CYAN}║${NC}     agents (plural), plugins, mcp.servers   ${NC}"
-    echo -e "${CYAN}║${NC}     environment/disabled, Config: cli.json  ${NC}"
-    echo -e "${CYAN}║${NC}"
-    echo -e "${CYAN}║${NC}  ${BOLD}d${NC}${CYAN}) Auto-detect from installed opencode     ${NC}"
-    echo -e "${CYAN}╚══════════════════════════════════════════╝${NC}"
-    echo ""
-
-    # Non-interactive: detect automatically, default V2
-    if [ ! -t 0 ]; then
-        local detected
-        detected="$(detect_opencode_major)"
-        if [ "$detected" = "1" ]; then
-            warn "Non-interactive mode. Auto-detected OpenCode V1."
-            export OPENCODE_JCE_OPENCODE_MAJOR="1"
-        else
-            warn "Non-interactive mode. Auto-detected OpenCode V2."
-            export OPENCODE_JCE_OPENCODE_MAJOR="2"
-        fi
-        return
-    fi
-
-    read -rp "  Your choice [1/2/d]: " version_choice
-
-    case "$version_choice" in
-        1)
-            success "Selected: OpenCode V1"
-            export OPENCODE_JCE_OPENCODE_MAJOR="1"
-            ;;
-        2)
-            success "Selected: OpenCode V2"
-            export OPENCODE_JCE_OPENCODE_MAJOR="2"
-            ;;
-        [dD])
-            local detected
-            detected="$(detect_opencode_major)"
-            if [ "$detected" = "1" ]; then
-                success "Auto-detected: OpenCode V1"
-            else
-                success "Auto-detected: OpenCode V2"
-            fi
-            export OPENCODE_JCE_OPENCODE_MAJOR="$detected"
-            ;;
-        *)
-            warn "Invalid choice. Defaulting to OpenCode V2."
-            export OPENCODE_JCE_OPENCODE_MAJOR="2"
-            ;;
-    esac
-    echo ""
-}
 
 main() {
     print_banner
@@ -1558,28 +1062,30 @@ main() {
     detect_package_manager
     echo ""
 
-    # Auto-detect OpenCode config location and backup FIRST (needed for version detection)
     detect_opencode_config
-    backup_existing_config
     info "Config directory: $CONFIG_DIR"
-    echo ""
-
-    # Version selection after config dir is known (auto-detect uses config files)
     select_opencode_version
-    info "Target OpenCode version: V${OPENCODE_JCE_OPENCODE_MAJOR}"
-    echo ""
 
-    install_git
+    trap cleanup_install EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opencode-jce-install.XXXXXXXXXX")"
+    # Match shared merge preflight: refuse symlinked config ancestors before copying or moving anything.
+    local path="$CONFIG_DIR"
+    while [ "$path" != / ]; do
+        [ ! -L "$path" ] || error "Refusing symlinked config path: $path"
+        path="${path%/*}"
+        path="${path:-/}"
+    done
+    load_install_source
     install_bun
-    install_opencode
-    echo ""
-
+    mkdir -p "${CONFIG_DIR%/*}"
     deploy_config
-    register_context_keeper
-    register_tui_plugin
     precache_mcp_packages
     select_and_install_lsp
     print_summary
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main "$@"
+fi

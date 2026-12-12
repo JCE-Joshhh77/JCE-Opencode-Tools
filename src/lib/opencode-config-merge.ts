@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync, readdirSync } from "fs";
 import { dirname, join, relative, resolve } from "path";
 import { execFileSync } from "child_process";
+import { fileURLToPath } from "url";
 import { buildDefaultMcpConfig, buildDefaultOpenCodeJson, buildDefaultTuiJson, type OpenCodeMajorVersion } from "./opencode-json-template.js";
 import { buildAgentConfigs } from "../plugin/config.js";
 import { cleanupLegacyMcpEntries } from "./version.js";
@@ -204,12 +205,6 @@ export function writeTuiJsonAtomic(configDir: string, data: unknown, majorVersio
   writeJsonAtomic(configPath, data);
 }
 
-function mergeStringArray(existing: unknown, defaults: unknown): string[] {
-  const base = Array.isArray(existing) ? existing.filter((item): item is string => typeof item === "string") : [];
-  const additions = Array.isArray(defaults) ? defaults.filter((item): item is string => typeof item === "string") : [];
-  return [...base, ...additions.filter((item) => !base.includes(item))];
-}
-
 function mergeRecord(existing: unknown, defaults: unknown): Record<string, unknown> {
   const base = existing && typeof existing === "object" && !Array.isArray(existing) ? existing as Record<string, unknown> : {};
   const additions = defaults && typeof defaults === "object" && !Array.isArray(defaults) ? defaults as Record<string, unknown> : {};
@@ -222,6 +217,54 @@ function objectRecord(value: unknown): Record<string, unknown> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function pluginTarget(entry: unknown): unknown {
+  return Array.isArray(entry) ? entry[0] : isRecord(entry) ? entry.package : entry;
+}
+
+function jceTarget(entry: unknown, configDir: string): string | undefined {
+  const target = pluginTarget(entry);
+  if (typeof target !== "string") return;
+  const raw = target.replace(/\\/g, "/").replace(/\/$/, "");
+  for (const directory of ["cli", "cli-v2"]) {
+    const root = resolve(configDir, directory);
+    const oldPrefix = `file://${root.replace(/\\/g, "/")}`;
+    for (const suffix of ["", "/src/plugin/index.ts", "/src/plugin/tui.tsx"]) {
+      if (raw === oldPrefix + suffix) return suffix.slice(1);
+    }
+    try {
+      const path = target.startsWith("file:") ? fileURLToPath(target) : target;
+      const local = relative(root, resolve(configDir, path)).replace(/\\/g, "/");
+      if (local === "" || local === "src/plugin/index.ts" || local === "src/plugin/tui.tsx") return local;
+    } catch { /* Not a supported local path. */ }
+  }
+}
+
+function mergePlugins(
+  current: unknown, legacy: unknown, defaults: unknown, configDir: string, major: OpenCodeMajorVersion,
+  preferredTarget = major === 2 ? "" : "src/plugin/index.ts",
+) {
+  const entries = [...(Array.isArray(current) ? current : []), ...(Array.isArray(legacy) ? legacy : [])];
+  const preferred = entries.findIndex((entry) => jceTarget(entry, configDir) === preferredTarget);
+  const managed = preferred < 0 ? entries.findIndex((entry) => jceTarget(entry, configDir) !== undefined) : preferred;
+  const defaultTarget = Array.isArray(defaults) ? defaults[0] : undefined;
+  const plugins = entries.flatMap((entry, index) => {
+    const target = pluginTarget(entry);
+    const options = Array.isArray(entry) ? entry[1] : isRecord(entry) ? entry.options : undefined;
+    if (jceTarget(entry, configDir) !== undefined) {
+      if (index !== managed || defaultTarget === undefined) return [];
+      if (options === undefined) return [defaultTarget];
+      return major === 2 ? [{ package: defaultTarget, options }] : [[defaultTarget, options]];
+    }
+    // V2 directives are order-sensitive. Do not deduplicate user entries.
+    if (typeof target !== "string") return [entry];
+    if (major === 2 && Array.isArray(entry)) return [options === undefined ? target : { package: target, options }];
+    if (major === 1 && isRecord(entry)) return [options === undefined ? target : [target, options]];
+    return [entry];
+  });
+  if (managed < 0 && defaultTarget !== undefined) plugins.push(defaultTarget);
+  return plugins;
 }
 
 export function readOrRepairOpenCodeJson(configDir: string): ReadOpenCodeJsonResult {
@@ -299,11 +342,11 @@ export function ensureOpenCodeJsonEntries(
   if (majorVersion === 1) {
     // Migrate V2 `plugins` (plural) → V1 `plugin` (singular).
     const legacyPlugins = Array.isArray(merged.plugins) ? merged.plugins : [];
-    merged.plugin = mergeStringArray(mergeStringArray(merged.plugin, legacyPlugins), defaults.plugin);
+    merged.plugin = mergePlugins(merged.plugin, legacyPlugins, defaults.plugin, configDir, 1);
     delete merged.plugins;
   } else {
     const legacyPlugins = Array.isArray(merged.plugin) ? merged.plugin : [];
-    merged.plugins = mergeStringArray(merged.plugins, [...legacyPlugins, ...(defaults.plugins as unknown[] ?? [])]);
+    merged.plugins = mergePlugins(merged.plugins, legacyPlugins, defaults.plugins, configDir, 2);
     delete merged.plugin;
   }
   if (majorVersion === 1) {
@@ -346,19 +389,19 @@ export function ensureOpenCodeJsonEntries(
 
     // Migrate V1 flat `mcp` servers → V2 `mcp.servers`.
     const currentMcp = objectRecord(merged.mcp);
-    const legacyFlatServers = Object.fromEntries(Object.entries(currentMcp).filter(([key]) => key !== "servers"));
+    const flatEntries = Object.entries(currentMcp).filter(([key]) => key !== "servers");
     const currentServers = objectRecord(currentMcp.servers);
     // Convert V1-shaped entries (env/enabled) to V2 shape (environment/disabled).
-    const migratedLegacyServers = Object.fromEntries(Object.entries(legacyFlatServers).map(([key, entry]) => {
-      if (!isRecord(entry)) return [key, entry];
-      // Skip non-server entries that may be V2 config keys like `servers`.
-      if (!("type" in entry)) return [key, entry];
-      return [key, convertPluginMcpEntryToV2(entry)];
-    }));
+    const migratedLegacyServers = Object.fromEntries(flatEntries.flatMap(([key, entry]) =>
+      isRecord(entry) && (entry.type === "local" || entry.type === "remote")
+        ? [[key, convertPluginMcpEntryToV2(entry)]] : []));
     const mergedServers = mergeRecord(currentServers, migratedLegacyServers);
     const defaultServers = objectRecord(objectRecord(defaults.mcp).servers);
     const safeServerDefaults = Object.fromEntries(Object.entries(defaultServers).filter(([id]) => !(id in mergedServers)));
-    merged.mcp = { servers: mergeRecord(mergedServers, safeServerDefaults) };
+    merged.mcp = {
+      ...Object.fromEntries(flatEntries.filter(([key]) => !Object.hasOwn(migratedLegacyServers, key))),
+      servers: mergeRecord(mergedServers, safeServerDefaults),
+    };
   }
   merged.lsp = mergeRecord(merged.lsp, defaults.lsp);
   cleanupLegacyMcpEntries(merged as Record<string, any>);
@@ -366,10 +409,9 @@ export function ensureOpenCodeJsonEntries(
   const mcp = objectRecord(merged.mcp);
   const defaultMcp = objectRecord(defaults.mcp);
   // V1 flat MCP servers are now migrated into mcp.servers during the V2 path above.
-  const usesLegacyContextKeeper = majorVersion === 2 && "context-keeper" in mcp;
-  const mcpServers = majorVersion === 1 || usesLegacyContextKeeper ? mcp : objectRecord(mcp.servers);
+  const mcpServers = majorVersion === 1 ? mcp : objectRecord(mcp.servers);
   const defaultMcpServers = majorVersion === 1
-    ? mcp
+    ? defaultMcp
     : objectRecord(defaultMcp.servers);
   const defaultContextKeeper = defaultMcpServers["context-keeper"];
   const contextKeeper = mcpServers["context-keeper"];
@@ -379,10 +421,7 @@ export function ensureOpenCodeJsonEntries(
       : undefined;
     const currentCommand = currentContextKeeper?.command;
     const defaultCommand = (defaultContextKeeper as Record<string, unknown>).command;
-    const currentEnv = currentContextKeeper?.env;
-    const needsProjectRoot = !currentEnv ||
-      typeof currentEnv !== "object" ||
-      !("PROJECT_ROOT" in (currentEnv as Record<string, unknown>));
+    const envKey = majorVersion === 1 ? "env" : "environment";
     const needsCliPath = !Array.isArray(currentCommand) ||
       !Array.isArray(defaultCommand) ||
       JSON.stringify(currentCommand) !== JSON.stringify(defaultCommand);
@@ -390,8 +429,16 @@ export function ensureOpenCodeJsonEntries(
     const managedContextKeeper = Array.isArray(currentCommand) && currentCommand.some((part) =>
       typeof part === "string" && /(?:^|[/\\])src[/\\]mcp[/\\]context-keeper\.ts$/.test(part)
     );
-    if (currentContextKeeper && managedContextKeeper && (needsProjectRoot || needsCliPath)) {
-      mcpServers["context-keeper"] = defaultContextKeeper;
+    if (currentContextKeeper && managedContextKeeper) {
+      const defaultEnv = objectRecord((defaultContextKeeper as Record<string, unknown>)[envKey]);
+      const currentEnv = objectRecord(currentContextKeeper[envKey]);
+      if (needsCliPath || !("PROJECT_ROOT" in currentEnv)) {
+        mcpServers["context-keeper"] = {
+          ...currentContextKeeper,
+          command: defaultCommand,
+          [envKey]: { ...defaultEnv, ...currentEnv },
+        };
+      }
     }
   }
 
@@ -415,20 +462,15 @@ export function ensureTuiJsonEntries(
   const configPath = join(configDir, tuiConfigName(majorVersion));
   const { config: current, repaired, backupPath } = readOrRepairTuiJson(configDir, majorVersion);
 
-  // Clean up the other version's TUI config file to avoid cross-version confusion.
-  const otherConfig = majorVersion === 1 ? "cli.json" : "tui.json";
-  const otherPath = join(configDir, otherConfig);
-  if (existsSync(otherPath)) {
-    try { unlinkSync(otherPath); } catch { /* best-effort */ }
-  }
-
   const merged: Record<string, unknown> = { ...current };
   if (!("$schema" in merged) && "$schema" in defaults) merged.$schema = defaults.$schema;
   if (majorVersion === 1) {
-    merged.plugin = mergeStringArray(merged.plugin, defaults.plugin);
+    merged.plugin = mergePlugins(merged.plugin, undefined, defaults.plugin, configDir, 1, "src/plugin/tui.tsx");
     merged.plugin_enabled = mergeRecord(merged.plugin_enabled, defaults.plugin_enabled);
-  } else {
-    merged.plugins = mergeStringArray(merged.plugins, defaults.plugins);
+  } else if (Array.isArray(merged.plugins)) {
+    const plugins = merged.plugins.filter((entry) => pluginTarget(entry) !== "opencode-jce-token-savings" && jceTarget(entry, configDir) === undefined);
+    if (plugins.length) merged.plugins = plugins;
+    else delete merged.plugins;
   }
 
   const before = JSON.stringify(current);

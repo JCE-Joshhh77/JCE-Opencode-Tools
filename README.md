@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/JCETools-Petra/JCE-Opencode-Tools/actions/workflows/ci.yml/badge.svg)](https://github.com/JCETools-Petra/JCE-Opencode-Tools/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-3.10.0-green)]()
+[![Version](https://img.shields.io/badge/Version-3.10.1-green)]()
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-brightgreen)]()
 
 **Install once. Get structured agents, workflows, orchestration, MCP tools, LSP config, and safer updates.**
@@ -53,6 +53,8 @@ Specialist routing:
 
 ## Install
 
+Install Bun, Git, and OpenCode first. Run `opencode --version` in the same terminal you will use for the installer. If you select a major explicitly, it must match the executable on `PATH`. JCE does not switch or downgrade OpenCode. Close OpenCode before reinstalling on Windows so it does not lock the existing CLI files.
+
 ### Linux / macOS
 
 ```bash
@@ -71,6 +73,8 @@ After install:
 opencode-jce --version
 opencode-jce doctor
 ```
+
+OpenCode V2 loads the JCE server and TUI from one package entry; V1 uses separate server and TUI entries. MCP servers that use `npx` need Node.js/npm and may need their own credentials. Configuration alone does not verify those connections. On V1, the first launch may need to download OpenCode's plugin runtime dependencies.
 
 Install path:
 

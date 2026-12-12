@@ -7,7 +7,8 @@
  * - LSP: auto-detected from installed commands at install time.
  */
 
-import { join } from "path";
+import { join, resolve } from "path";
+import { pathToFileURL } from "url";
 import { existsSync, readFileSync } from "fs";
 import { commandExistsSync, FILETYPE_EXTENSIONS } from "./utils.js";
 
@@ -181,12 +182,11 @@ export function buildDefaultOpenCodeJson(
   // Auto-detect installed LSP servers
   const lsp = detectInstalledLsp(configDir);
 
-  const normalizedConfigDir = configDir.replace(/\\/g, "/");
   return {
     $schema: "https://opencode.ai/config.json",
     ...(majorVersion === 1
-      ? { plugin: [`file://${normalizedConfigDir}/cli/src/plugin/index.ts`] }
-      : { plugins: [`file://${normalizedConfigDir}/cli`] }),
+      ? { plugin: [pathToFileURL(resolve(configDir, "cli/src/plugin/index.ts")).href] }
+      : { plugins: [pathToFileURL(resolve(configDir, "cli")).href] }),
     ...(majorVersion === 1
       ? { agent: agentConfigs ? buildJceAgents(agentConfigs, 1) : {} }
       : { agents: agentConfigs ? buildJceAgents(agentConfigs, 2) : {} }),
@@ -196,15 +196,13 @@ export function buildDefaultOpenCodeJson(
 }
 
 export function buildDefaultTuiJson(configDir: string, majorVersion: OpenCodeMajorVersion = 2): Record<string, unknown> {
-  const normalizedConfigDir = configDir.replace(/\\/g, "/");
   return majorVersion === 1
     ? {
         $schema: "https://opencode.ai/tui.json",
-        plugin: [`file://${normalizedConfigDir}/cli/src/plugin/tui.tsx`],
+        plugin: [pathToFileURL(resolve(configDir, "cli/src/plugin/tui.tsx")).href],
         plugin_enabled: { "opencode-jce-token-savings": true },
       }
     : {
         $schema: "https://opencode.ai/v2/cli.json",
-        plugins: [`file://${normalizedConfigDir}/cli`],
       };
 }

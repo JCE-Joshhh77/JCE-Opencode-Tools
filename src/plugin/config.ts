@@ -11,7 +11,7 @@ export interface PluginAgentConfig {
   systemPrompt: string;
 }
 
-export function buildAgentConfigs(): Record<string, PluginAgentConfig> {
+export function buildAgentConfigs(applySavedModels = true): Record<string, PluginAgentConfig> {
   const agents: Record<string, PluginAgentConfig> = {
     "jce-worker": buildJceWorkerAgent(),
     oracle: buildOracleAgent(),
@@ -20,5 +20,5 @@ export function buildAgentConfigs(): Record<string, PluginAgentConfig> {
     frontend: buildFrontendAgent(),
     android: buildAndroidAgent(),
   };
-  return applyJcePluginSettings(agents);
+  return applySavedModels ? applyJcePluginSettings(agents) : agents;
 }

@@ -3,11 +3,10 @@ import type { PluginOptions } from "@opencode-ai/plugin";
 import type { TuiPluginApi, TuiPluginMeta } from "@opencode-ai/plugin/tui";
 import { Plugin as V2Plugin } from "@opencode/plugin/tui";
 import { getConfigurableAgentIds, listAvailableModels, loadJcePluginSettings, saveJcePluginSettings } from "./lib/settings.js";
-import { createContextBudgetLineSignal, renderContextBudgetLine } from "./lib/token-savings-sidebar.js";
+import { createContextBudgetLineSignal } from "./lib/token-savings-sidebar.js";
 
-export function buildJceModelOptions() {
+export function buildJceModelOptions(models = listAvailableModels()) {
   const settings = loadJcePluginSettings();
-  const models = listAvailableModels();
   return [
     ...getConfigurableAgentIds().map((agent) => ({
       title: agent,
@@ -34,9 +33,14 @@ export function buildJceModelOptions() {
   ];
 }
 
+async function listV2Models(context: V2Plugin.Context): Promise<string[]> {
+  const { data } = await context.client.model.list({ location: context.location, types: ["chat"] });
+  return [...new Set(data.map(({ providerID, id }) => `${providerID}/${id}`))].sort();
+}
+
 async function selectAgent(context: V2Plugin.Context): Promise<void> {
   const settings = loadJcePluginSettings();
-  const models = listAvailableModels();
+  const models = await listV2Models(context);
   const agent = await context.ui.dialog.select({
     title: "JCE Agent Model",
     placeholder: "Select agent",
@@ -61,16 +65,17 @@ async function selectAgent(context: V2Plugin.Context): Promise<void> {
     ],
   });
   if (!model) return;
-  settings.agents[agent] = model === "default" ? null : model;
-  await saveJcePluginSettings(settings);
+  const latest = loadJcePluginSettings();
+  latest.agents[agent] = model === "default" ? null : model;
+  await saveJcePluginSettings(latest);
   context.ui.toast.show({ message: model === "default" ? `${agent} now uses active OpenCode model.` : `${agent} now uses ${model}.`, variant: "success" });
 }
 
 async function showModels(context: V2Plugin.Context): Promise<void> {
   await context.ui.dialog.select({
     title: "JCE Agent Models",
-    placeholder: "Search models. Use /jce-agent-model <agent> <provider/model|default> to set.",
-    options: buildJceModelOptions(),
+    placeholder: "Search models. Use /jce-agent-model to change an override.",
+    options: buildJceModelOptions(await listV2Models(context)),
   });
 }
 
@@ -215,10 +220,14 @@ const v2Plugin = V2Plugin.define({
       ],
     }));
 
-    return context.ui.slot({
+    const removeSlot = context.ui.slot({
       append: "sidebar.content",
-      render: () => <text fg={context.theme.text.muted}>Token Savings\n{renderContextBudgetLine(context)}</text>,
+      render: () => {
+        const line = createContextBudgetLineSignal(context);
+        return <text fg={context.theme.text.muted}>{"Token Savings\n"}{line()}</text>;
+      },
     });
+    return removeSlot;
   },
 });
 

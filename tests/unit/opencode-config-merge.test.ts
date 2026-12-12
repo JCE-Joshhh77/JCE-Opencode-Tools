@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { pathToFileURL } from "url";
 import { detectOpenCodeMajorVersion, ensureOpenCodeJsonEntries, ensureTuiJsonEntries, parseOpenCodeMajorVersion, stripTrailingCommas, stripBom } from "../../src/lib/opencode-config-merge.ts";
 import { readdirSync } from "fs";
 
@@ -50,16 +51,74 @@ describe("opencode config merge", () => {
     expect(pluginEntries.length).toBe(new Set(pluginEntries).size);
   });
 
-  test("creates cli.json with JCE CLI plugin without duplicating entries", () => {
-    const configDir = tempConfigDir();
+  test("removes stale JCE TUI registrations without losing user plugins", () => {
+    const configDir = join(tempConfigDir(), "config #1");
+    mkdirSync(configDir);
+    const legacyUrl = `file://${configDir.replace(/\\/g, "/")}/cli`;
+    const custom = { package: "custom-cli", options: { enabled: true } };
+    writeFileSync(join(configDir, "cli.json"), JSON.stringify({ plugins: [
+      "opencode-jce-token-savings", `${legacyUrl}/src/plugin/tui.tsx`, legacyUrl,
+      pathToFileURL(join(configDir, "cli-v2")).href, custom,
+    ] }));
 
     ensureTuiJsonEntries(configDir, 2);
     ensureTuiJsonEntries(configDir, 2);
 
     const merged = JSON.parse(readFileSync(join(configDir, "cli.json"), "utf8"));
     expect(merged.$schema).toBe("https://opencode.ai/v2/cli.json");
-    expect(merged.plugins).toContain(`file://${configDir.replace(/\\/g, "/")}/cli`);
-    expect(merged.plugins.length).toBe(new Set(merged.plugins).size);
+    expect(merged.plugins).toEqual([custom]);
+  });
+
+  test("migrates JCE server registration while retaining third-party plugin options", () => {
+    const configDir = tempConfigDir();
+    const legacyUrl = `file://${configDir.replace(/\\/g, "/")}/cli`;
+    const configPath = join(configDir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({
+      plugins: [{ package: legacyUrl, options: { managed: true } }, "-opencode-jce", { package: "v2", options: { enabled: true } }, "-v2", "v2"],
+      plugin: [`${legacyUrl}/src/plugin/index.ts`, ["v1", { enabled: false }]],
+    }));
+    ensureOpenCodeJsonEntries(configDir, 2);
+    expect(ensureOpenCodeJsonEntries(configDir, 2).changed).toBe(false);
+    expect(JSON.parse(readFileSync(configPath, "utf8")).plugins).toEqual([
+      { package: pathToFileURL(join(configDir, "cli")).href, options: { managed: true } },
+      "-opencode-jce",
+      { package: "v2", options: { enabled: true } },
+      "-v2",
+      "v2",
+      { package: "v1", options: { enabled: false } },
+    ]);
+  });
+
+  test("replaces side-by-side JCE registration without changing other local plugins", () => {
+    const configDir = join(tempConfigDir(), "config #1");
+    mkdirSync(configDir);
+    const configPath = join(configDir, "opencode.json");
+    const sideBySide = pathToFileURL(join(configDir, "cli-v2")).href;
+    const other = pathToFileURL(join(configDir, "custom", "cli-v2")).href;
+    writeFileSync(configPath, JSON.stringify({ plugins: [
+      { package: sideBySide, options: { keep: true } }, other,
+      `file://${configDir.replace(/\\/g, "/")}/cli/src/plugin/index.ts`,
+    ] }));
+    ensureOpenCodeJsonEntries(configDir, 2);
+    expect(JSON.parse(readFileSync(configPath, "utf8")).plugins).toEqual([
+      { package: pathToFileURL(join(configDir, "cli")).href, options: { keep: true } }, other,
+    ]);
+    expect(ensureOpenCodeJsonEntries(configDir, 2).changed).toBe(false);
+  });
+
+  test("updates managed V2 context-keeper path without enabling it or discarding options", () => {
+    const configDir = tempConfigDir();
+    const configPath = join(configDir, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ mcp: { codemode: false, servers: {
+      "context-keeper": { type: "local", command: ["bun", "run", "/old/src/mcp/context-keeper.ts"], disabled: true, environment: { CUSTOM: "value" } },
+    } } }));
+    ensureOpenCodeJsonEntries(configDir, 2);
+    const { mcp } = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(mcp.codemode).toBe(false);
+    expect(mcp.servers["context-keeper"]).toMatchObject({
+      command: ["bun", "run", join(configDir, "cli", "src", "mcp", "context-keeper.ts").replace(/\\/g, "/")],
+      disabled: true, environment: { CUSTOM: "value", PROJECT_ROOT: "{env:PROJECT_ROOT}" },
+    });
   });
 
   test("preserves existing user value for JCE-known sections when already configured", () => {
@@ -174,10 +233,10 @@ describe("opencode config merge", () => {
 
     const server = JSON.parse(readFileSync(join(configDir, "opencode.json"), "utf8"));
     const tui = JSON.parse(readFileSync(join(configDir, "tui.json"), "utf8"));
-    expect(server.plugin).toContain(`file://${configDir.replace(/\\/g, "/")}/cli/src/plugin/index.ts`);
+    expect(server.plugin).toContain(pathToFileURL(join(configDir, "cli/src/plugin/index.ts")).href);
     expect(server.plugins).toBeUndefined();
     expect(tui.$schema).toBe("https://opencode.ai/tui.json");
-    expect(tui.plugin).toContain(`file://${configDir.replace(/\\/g, "/")}/cli/src/plugin/tui.tsx`);
+    expect(tui.plugin).toContain(pathToFileURL(join(configDir, "cli/src/plugin/tui.tsx")).href);
     expect(tui.plugin_enabled["opencode-jce-token-savings"]).toBe(true);
     expect(server.agent["jce-worker"].prompt).toBeString();
     expect(server.mcp["context-keeper"].env).toBeTruthy();
@@ -255,7 +314,7 @@ describe("opencode config merge", () => {
     expect(config.mcp.memory.enabled).toBe(true);
   });
 
-  test("cleans up the other version's TUI config file when switching versions", () => {
+  test("preserves the other version's TUI config file when switching versions", () => {
     const configDir = tempConfigDir();
     // Start with V1 tui.json
     writeFileSync(join(configDir, "tui.json"), JSON.stringify({
@@ -265,16 +324,16 @@ describe("opencode config merge", () => {
 
     ensureTuiJsonEntries(configDir, 2);
 
-    // V1 tui.json should be deleted, V2 cli.json should be created.
-    expect(existsSync(join(configDir, "tui.json"))).toBe(false);
+    // Create V2 cli.json without deleting the existing V1 tui.json.
+    expect(existsSync(join(configDir, "tui.json"))).toBe(true);
     expect(existsSync(join(configDir, "cli.json"))).toBe(true);
     const cli = JSON.parse(readFileSync(join(configDir, "cli.json"), "utf8"));
     expect(cli.$schema).toBe("https://opencode.ai/v2/cli.json");
-    expect(cli.plugins).toBeDefined();
+    expect(cli.plugins).toBeUndefined();
 
-    // Now switch back to V1 — cli.json should be deleted, tui.json recreated.
+    // Switching back must also preserve the V2 cli.json.
     ensureTuiJsonEntries(configDir, 1);
-    expect(existsSync(join(configDir, "cli.json"))).toBe(false);
+    expect(existsSync(join(configDir, "cli.json"))).toBe(true);
     expect(existsSync(join(configDir, "tui.json"))).toBe(true);
     const tui = JSON.parse(readFileSync(join(configDir, "tui.json"), "utf8"));
     expect(tui.$schema).toBe("https://opencode.ai/tui.json");

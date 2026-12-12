@@ -61,8 +61,15 @@ export function listAvailableModels(): string[] {
   const result: string[] = [];
   const opencodeCommand = process.env.OPENCODE_JCE_OPENCODE_COMMAND ?? "opencode";
   if (process.env.NODE_ENV !== "test" || process.env.OPENCODE_JCE_OPENCODE_COMMAND) {
-    const opencodeModels = spawnSync(opencodeCommand, ["--pure", "models"], { encoding: "utf-8", timeout: 15000 });
-    if (opencodeModels.status === 0) {
+    const options = { encoding: "utf-8", timeout: 15000 } as const;
+    const batch = process.platform === "win32" && /\.(cmd|bat)$/i.test(opencodeCommand);
+    const opencodeModels = batch
+      // Expand a quoted variable once; never interpolate the path into cmd source.
+      ? /["\r\n]/.test(opencodeCommand) ? undefined : spawnSync(process.env.ComSpec || "cmd.exe", [
+        "/d", "/v:off", "/s", "/c", '""%JCE_OPENCODE_BATCH%" --pure models"',
+      ], { ...options, windowsVerbatimArguments: true, env: { ...process.env, JCE_OPENCODE_BATCH: opencodeCommand } })
+      : spawnSync(opencodeCommand, ["--pure", "models"], options);
+    if (opencodeModels?.status === 0) {
       for (const line of opencodeModels.stdout.split(/\r?\n/)) {
         const model = line.trim();
         if (/^[^\s/]+\/.+/.test(model)) result.push(model);

@@ -93,7 +93,7 @@ describe("plugin settings", () => {
 
   test("lists models from OpenCode CLI when provider registry has built-in models", () => {
     const configDir = tempConfigDir("opencode-models");
-    const binDir = join(configDir, "bin");
+    const binDir = join(configDir, "bin & tools %PATH%!");
     mkdirSync(binDir, { recursive: true });
     const bunPath = process.execPath;
     writeFileSync(join(binDir, "opencode"), `#!${bunPath}\nconsole.log("opencode/minimax-m2.5-free")\nconsole.log("anthropic/claude-opus-4-6")\nconsole.log("openai/gpt-5.5-fast")\n`, { mode: 0o755 });

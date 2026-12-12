@@ -25,14 +25,13 @@ describe("update stale OpenCode process cleanup", () => {
     expect(planStaleOpenCodeProcessKills(processes, 999, "/Users/me/.config/opencode").map((entry) => entry.pid)).toEqual([102]);
   });
 
-  test("installers invoke stale process cleanup after CLI installation", () => {
+  test("Unix installer invokes optional stale process cleanup; Windows leaves running processes alone", () => {
     const root = process.cwd();
     const sh = readFileSync(join(root, "install.sh"), "utf8");
     const ps = readFileSync(join(root, "install.ps1"), "utf8");
     expect(sh).toContain("terminate_stale_opencode_processes");
     expect(sh).toContain("OPENCODE_JCE_SKIP_PROCESS_CLEANUP");
-    expect(ps).toContain("Stop-StaleOpenCodeProcesses");
-    expect(ps).toContain("OPENCODE_JCE_SKIP_PROCESS_CLEANUP");
+    expect(ps).not.toContain("Stop-StaleOpenCodeProcesses");
   });
 
   test("installers fail Factory Droid plugin install clearly when droid is missing", () => {

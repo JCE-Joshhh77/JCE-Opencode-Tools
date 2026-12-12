@@ -6,6 +6,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/), versioned with 
 
 ---
 
+## [3.10.1] - 2026-10-26
+
+### Fixed
+- Bash and PowerShell installers verify the installed OpenCode major before changing configuration. They stage and validate the payload before activation and restore the previous config, CLI, and shim on deployment failure.
+- OpenCode V2 tools register with compatible schemas. V1 plugin entries use canonical file URLs, and reinstall removes duplicate JCE registrations across `cli` and `cli-v2` without removing unrelated plugins.
+- Windows model discovery supports explicit `.cmd` and `.bat` overrides, including paths containing spaces.
+- Bash reinstall moves the previous CLI into the backup instead of copying its dependencies. Failed LSP setup no longer falls back to directly rewriting OpenCode config.
+
+### Changed
+- Public installers use a versioned GitHub payload and verify the checkout SHA. Local checkout installs and unverified Bun bootstrap require explicit opt-in.
+- Added a six-job installer smoke matrix for Windows, Ubuntu, and macOS. Local fresh and repeat installs verified server activation on Windows and Ubuntu WSL with OpenCode `1.18.34` and `2.5.1`. These checks do not establish TUI activation or MCP connectivity.
+- Updated the OpenCode V2 plugin SDK and its OpenTUI dependencies for compatibility with OpenCode `2.5.1`.
+
+### Security
+- The dependency audit reports 11 fewer advisories than `v3.10.0`, with no new advisories. The candidate still has 56 findings, including 32 high and no critical findings.
+
 ## [3.10.0] - 2026-10-08
 
 ### Added — Explicit V1/V2 Version Selection
