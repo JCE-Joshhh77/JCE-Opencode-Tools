@@ -6,6 +6,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/), versioned with 
 
 ---
 
+## [3.10.2] - 2026-12-19
+
+### Fixed
+- OpenCode V2 model overrides use the matching chat catalog entry. Unavailable models leave the active model unchanged.
+
+### Changed
+- Replaced the full OpenCode V2 authoring dependency with local types for the server and TUI APIs JCE uses. Kept the V1 and V2 plugin entrypoints.
+- Updated Zod, Hono and its Node adapter, and other JCE dependencies; regenerated `bun.lock`.
+
+### Security
+- Removed unused `pacote`, `node-gyp`, and `tar` from JCE's dependency tree. Updated both transitive `semver` versions to fix GHSA-rfgr-cjwv-66j6 without changing either major version.
+- OSV-Scanner reported no known vulnerabilities in `bun.lock` without exclusions. This does not audit the separately installed OpenCode host.
+
+### Verification
+- Frozen install on Bun `1.3.14`, Windows server and TUI activation on OpenCode `1.18.34` and `2.5.1`, and local tagged update staging and rollback checked in isolated environments. Legacy V1 `1.14.48` server activation also passed.
+
 ## [3.10.1] - 2026-10-26
 
 ### Fixed

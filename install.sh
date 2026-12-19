@@ -6,7 +6,7 @@ set -euo pipefail
 # Install JCE for an existing OpenCode CLI.
 # ═══════════════════════════════════════════════════════════════
 
-VERSION="3.10.1"
+VERSION="3.10.2"
 REPO_URL="https://github.com/JCETools-Petra/JCE-Opencode-Tools.git"
 TEMP_DIR=""
 INSTALL_WORK_DIR=""

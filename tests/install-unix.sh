@@ -50,7 +50,7 @@ case "$1 $2" in
           *.install.*) ;;
           *) [ "$TEST_PHASE" != activation-fail ] || exit 13 ;;
         esac
-        echo 3.10.1 ;;
+        echo 3.10.2 ;;
       factory) exit 14 ;;
       *) exit 15 ;;
     esac ;;
@@ -142,7 +142,7 @@ TEST_VERSION=2.5.1 TEST_PHASE=ok OPENCODE_JCE_OPENCODE_MAJOR=2 run
 [ "$(cat "$config/opencode.json")" = 2 ]
 [ ! -e "$config/cli/original" ] && [ -d "$config/cli/node_modules" ]
 grep -q 'original payload' "$config".backup.*/cli/original
-[ "$(TEST_PHASE=ok "$shim" --version)" = 3.10.1 ] && [ -e "$shim.bunx" ]
+[ "$(TEST_PHASE=ok "$shim" --version)" = 3.10.2 ] && [ -e "$shim.bunx" ]
 [ "$(cat "$HOME/.config/opencode/opencode.json")" = 'untouched home config' ]
 [ -f "$checkout/src/index.ts" ] && [ ! -e "$checkout/node_modules" ]
 [ -z "$(ls -A "$TMPDIR")" ]

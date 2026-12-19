@@ -1,7 +1,7 @@
 import { createElement, insert, setProp } from "@opentui/solid";
 import type { PluginOptions } from "@opencode-ai/plugin";
 import type { TuiPluginApi, TuiPluginMeta } from "@opencode-ai/plugin/tui";
-import { Plugin as V2Plugin } from "@opencode/plugin/tui";
+import type { V2TuiContext } from "./opencode-v2-tui.js";
 import { getConfigurableAgentIds, listAvailableModels, loadJcePluginSettings, saveJcePluginSettings } from "./lib/settings.js";
 import { createContextBudgetLineSignal } from "./lib/token-savings-sidebar.js";
 
@@ -33,12 +33,12 @@ export function buildJceModelOptions(models = listAvailableModels()) {
   ];
 }
 
-async function listV2Models(context: V2Plugin.Context): Promise<string[]> {
+async function listV2Models(context: V2TuiContext): Promise<string[]> {
   const { data } = await context.client.model.list({ location: context.location, types: ["chat"] });
   return [...new Set(data.map(({ providerID, id }) => `${providerID}/${id}`))].sort();
 }
 
-async function selectAgent(context: V2Plugin.Context): Promise<void> {
+async function selectAgent(context: V2TuiContext): Promise<void> {
   const settings = loadJcePluginSettings();
   const models = await listV2Models(context);
   const agent = await context.ui.dialog.select({
@@ -71,7 +71,7 @@ async function selectAgent(context: V2Plugin.Context): Promise<void> {
   context.ui.toast.show({ message: model === "default" ? `${agent} now uses active OpenCode model.` : `${agent} now uses ${model}.`, variant: "success" });
 }
 
-async function showModels(context: V2Plugin.Context): Promise<void> {
+async function showModels(context: V2TuiContext): Promise<void> {
   await context.ui.dialog.select({
     title: "JCE Agent Models",
     placeholder: "Search models. Use /jce-agent-model to change an override.",
@@ -195,9 +195,9 @@ export async function tui(api: TuiPluginApi, _options: PluginOptions | undefined
   });
 }
 
-const v2Plugin = V2Plugin.define({
+export default {
   id: "opencode-jce-token-savings",
-  setup(context) {
+  setup(context: V2TuiContext): () => void {
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
@@ -229,9 +229,5 @@ const v2Plugin = V2Plugin.define({
     });
     return removeSlot;
   },
-});
-
-export default {
-  ...v2Plugin,
   tui,
 };

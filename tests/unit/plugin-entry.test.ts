@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createRoot } from "solid-js";
-import type { Plugin } from "@opencode/plugin";
-import type { ToolEditor, ToolHooks } from "@opencode/plugin/promise/tool";
 import { createEmptyRuntimeState, saveRuntimeState } from "../../src/plugin/lib/runtime-state.ts";
 
 import { createContextBudgetLineSignal, renderContextBudgetLine } from "../../src/plugin/lib/token-savings-sidebar.ts";
+
+type V2Context = Parameters<typeof import("../../src/plugin/index.ts").default.setup>[0];
+type ToolEditor = Parameters<Parameters<V2Context["tool"]["transform"]>[0]>[0];
+type AfterTool = Parameters<Parameters<V2Context["tool"]["hook"]>[1]>[0];
 
 function fakeTuiApi(root: string) {
   return {
@@ -27,9 +29,7 @@ describe("plugin entry point", () => {
 
   test("provides a TUI-only Token Savings module", () => {
     const source = readFileSync(join(process.cwd(), "src", "plugin", "tui.tsx"), "utf8");
-    expect(source).toContain('import { Plugin as V2Plugin } from "@opencode/plugin/tui"');
     expect(source).toContain('id: "opencode-jce-token-savings"');
-    expect(source).toContain("V2Plugin.define");
     expect(source).toContain("export async function tui");
     expect(readFileSync(join(process.cwd(), "src", "plugin", "lib", "token-savings-sidebar.ts"), "utf8")).toContain("top:");
     expect(source).not.toContain("server:");
@@ -39,7 +39,7 @@ describe("plugin entry point", () => {
     const { default: plugin } = await import("../../src/plugin/index.ts");
     const root = mkdtempSync(join(tmpdir(), "opencode-jce-v2-"));
     const tools: Parameters<ToolEditor["add"]>[0][] = [];
-    let after: ((event: ToolHooks["execute.after"]) => Promise<void>) | undefined;
+    let after: ((event: AfterTool) => Promise<void>) | undefined;
     const cleanup = await plugin.setup({
       location: { directory: root, project: { canonical: root } },
       agent: { transform: () => {} },
@@ -49,7 +49,7 @@ describe("plugin entry point", () => {
         hook: (_name: string, callback: typeof after) => { after = callback; },
       },
       event: { subscribe: async function* () {} },
-    } as unknown as Plugin.Context);
+    } as unknown as V2Context);
     try {
       expect(tools.find(({ name }) => name === "dispatch")).toMatchObject({
         options: { codemode: false },
@@ -57,7 +57,7 @@ describe("plugin entry point", () => {
       });
       const file = { type: "file", uri: "file:///example.txt", mime: "text/plain" } as const;
       const result = { content: [file, { type: "text" as const, text: "Plain tool output." }], output: { kept: true } };
-      const event = { status: "completed", tool: "read", result } as unknown as ToolHooks["execute.after"] & { result: typeof result };
+      const event = { status: "completed", tool: "read", result } as unknown as AfterTool & { result: typeof result };
       await after!(event);
       expect(event.result).toBe(result);
       const dense = Array.from({ length: 30 }, (_, i) => `// Comment ${i}`).join("\n");
@@ -78,6 +78,50 @@ describe("plugin entry point", () => {
     expect(mod.default.id).toBe("opencode-jce-token-savings");
     expect(typeof mod.default.setup).toBe("function");
     expect(typeof mod.default.tui).toBe("function");
+  });
+
+  test("V2 model override only selects a matching chat catalog entry", async () => {
+    const { default: plugin } = await import("../../src/plugin/index.ts");
+    const root = mkdtempSync(join(tmpdir(), "opencode-jce-v2-model-"));
+    const prior = process.env.XDG_CONFIG_HOME;
+    const config = join(root, "opencode");
+    mkdirSync(config);
+    writeFileSync(join(config, "opencode.json"), "{}");
+    writeFileSync(join(config, "jce-plugin.json"), JSON.stringify({ agents: { "jce-worker": "test/team/model" } }));
+    type Request = { kind: "primary" | "compaction"; agent: string; model: { providerID: string; id: string } };
+    let resolveModel: ((request: Request) => Promise<void>) | undefined;
+    let cleanup: (() => void) | undefined;
+    let calls = 0;
+    const catalog = { providerID: "test", id: "team/model", limit: { context: 8192 } };
+    process.env.XDG_CONFIG_HOME = root;
+    try {
+      cleanup = await plugin.setup({
+        location: { directory: root, project: { canonical: root } },
+        agent: { transform: () => {} },
+        session: { hook: (name: string, handler: typeof resolveModel) => { if (name === "experimental.model.resolve") resolveModel = handler; } },
+        model: { list: async (request: { types: string[] }) => {
+          expect(request.types).toEqual(["chat"]);
+          return { data: ++calls === 1 ? [] : [catalog] };
+        } },
+        tool: { transform: () => {}, hook: () => {} },
+        event: { subscribe: async function* () {} },
+      } as unknown as Parameters<typeof plugin.setup>[0]);
+      const original = { providerID: "original", id: "original" };
+      const request: Request = { kind: "primary", agent: "jce-worker", model: original };
+      expect(resolveModel).toBeDefined();
+      await resolveModel!({ ...request, kind: "compaction" });
+      expect(calls).toBe(0);
+      await resolveModel!(request);
+      expect(request.model).toBe(original);
+      await resolveModel!(request);
+      expect(request.model).toEqual({ providerID: "test", id: "team/model" });
+      expect(calls).toBe(2);
+    } finally {
+      cleanup?.();
+      if (prior === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prior;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("V1 TUI module registers JCE model slash commands", async () => {

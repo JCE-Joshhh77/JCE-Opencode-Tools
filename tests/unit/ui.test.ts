@@ -77,7 +77,7 @@ describe("banner", () => {
     console.log = originalLog;
 
     const output = logs.join("\n");
-    expect(output).toContain("v3.10.1");
+    expect(output).toContain("v3.10.2");
   });
 });
 

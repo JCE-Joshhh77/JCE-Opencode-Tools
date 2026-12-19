@@ -5,6 +5,8 @@ src/lib/factory-droid.ts
 src/lib/context-template.ts
 src/lib/context-index.ts
 src/plugin/index.ts
+src/plugin/opencode-v2-server.ts
+src/plugin/opencode-v2-tui.ts
 src/plugin/config.ts
 src/plugin/agents/jce-worker.ts
 src/plugin/agents/oracle.ts

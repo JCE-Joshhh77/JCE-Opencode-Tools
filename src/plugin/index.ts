@@ -1,10 +1,10 @@
 // Refactored (audit-2026-06-13): pure helpers extracted to src/plugin/hooks/plugin-helpers.ts.
 import { tool as legacyTool, type Plugin as LegacyPlugin, type Hooks } from "@opencode-ai/plugin";
-import { Model, Plugin, Provider } from "@opencode/plugin";
-import type { Result as V2ToolResult } from "@opencode/plugin/promise/tool";
+import type { V2ServerContext, V2ServerPlugin, V2ToolResult } from "./opencode-v2-server.js";
 import { appendFileSync, mkdirSync } from "fs";
 import { join } from "path";
 import { BackgroundManager } from "./background/manager.js";
+import type { OpenCodeClient, SessionPromptRequest } from "./background/types.js";
 import { buildDispatchTool, buildStatusTool, buildCollectTool } from "./tools/dispatch.js";
 import { buildAgentConfigs } from "./config.js";
 import { buildJceAgents } from "../lib/opencode-json-template.js";
@@ -72,7 +72,9 @@ import {
 } from "./hooks/plugin-helpers.js";
 
 
-async function buildHooks({ client, directory, worktree }: Pick<Parameters<LegacyPlugin>[0], "client" | "directory" | "worktree">,
+type HookInput = Pick<Parameters<LegacyPlugin>[0], "directory" | "worktree"> & { client: OpenCodeClient };
+
+async function buildHooks({ client, directory, worktree }: HookInput,
   agents = buildAgentConfigs()): Promise<Hooks> {
   const chineseTranslator = buildChineseTranslator(client);
   const manager = new BackgroundManager({ maxConcurrency: 5 });
@@ -1102,28 +1104,22 @@ async function buildHooks({ client, directory, worktree }: Pick<Parameters<Legac
   return hooks;
 }
 
-function contentText(content: unknown): string {
+function contentText(content: string | readonly ({ type: "text"; text: string } | { type: "file" | "reasoning" | "tool" })[] | undefined): string {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => part && typeof part === "object" && (part as any).type === "text" ? (part as any).text : "")
+  return content?.map((part) => part.type === "text" ? part.text : "")
     .filter(Boolean)
-    .join("\n");
+    .join("\n") ?? "";
 }
 
-function createV2ClientAdapter(ctx: Plugin.Context) {
+function createV2ClientAdapter(ctx: V2ServerContext) {
   return {
     session: {
       create: async (request: { body?: { parentID?: string } } = {}) =>
         ctx.session.create({ ...request.body, location: { directory: ctx.location.directory } }),
-      prompt: async (request: any) => {
-        const sessionID = request?.path?.id ?? request?.params?.id ?? request?.sessionID;
-        const body = request?.body ?? request;
-        const text = Array.isArray(body?.parts)
-          ? body.parts.map((part: any) => part?.type === "text" ? part.text : "").filter(Boolean).join("\n")
-          : body?.text ?? body?.content ?? "";
-        if (body?.agent) await ctx.session.switchAgent({ sessionID, agent: body.agent });
-        if (body?.model) await ctx.session.switchModel({ sessionID, model: { providerID: body.model.providerID, id: body.model.modelID ?? body.model.id } });
+      prompt: async ({ path: { id: sessionID }, body }: SessionPromptRequest) => {
+        const text = contentText(body.parts);
+        if (body.agent) await ctx.session.switchAgent({ sessionID, agent: body.agent });
+        if (body.model) await ctx.session.switchModel({ sessionID, model: { providerID: body.model.providerID, id: body.model.modelID } });
         await ctx.session.prompt({ sessionID, text });
         await ctx.session.wait({ sessionID });
         const messages = (await ctx.session.context({ sessionID })).toSorted((a, b) => a.time.created - b.time.created);
@@ -1145,11 +1141,11 @@ function legacyToolResultText(result: V2ToolResult): string {
   return contentText(result?.content) || (typeof result?.output === "string" ? result.output : "");
 }
 
-async function setupV2(ctx: Plugin.Context) {
+async function setupV2(ctx: V2ServerContext) {
   const client = createV2ClientAdapter(ctx);
   const configured = buildAgentConfigs(false);
   const hooks = await buildHooks({
-    client: client as unknown as Parameters<LegacyPlugin>[0]["client"],
+    client,
     directory: ctx.location.directory,
     worktree: ctx.location.project.canonical,
   }, configured);
@@ -1175,9 +1171,8 @@ async function setupV2(ctx: Plugin.Context) {
     if (match && (match[1] !== event.model.providerID || match[2] !== event.model.id)) {
       const [, providerID, id] = match;
       const { data } = await ctx.model.list({ location: ctx.location, types: ["chat"] });
-      if (data.some((entry) => entry.providerID === providerID && entry.id === id)) {
-        event.model = { providerID: Provider.ID.make(providerID!), id: Model.ID.make(id!) };
-      }
+      const entry = data.find((candidate) => candidate.providerID === providerID && candidate.id === id);
+      if (entry) event.model = { providerID: entry.providerID, id: entry.id };
     }
   });
 
@@ -1268,8 +1263,8 @@ async function setupV2(ctx: Plugin.Context) {
         types: ["session.created", "session.deleted", "session.status", "session.step.ended"],
         signal: controller.signal,
       })) {
-        const { data } = event;
         if (event.type === "session.created" || event.type === "session.deleted") {
+          const { data } = event;
           await hooks.event?.({ event: { type: event.type, properties: { info: { ...data, id: data.sessionID } } } } as any);
         } else if (event.type === "session.status" && event.data.status.type === "idle") {
           await hooks.event?.({ event: { type: "session.idle", properties: { sessionID: event.data.sessionID } } });
@@ -1286,9 +1281,10 @@ async function setupV2(ctx: Plugin.Context) {
 }
 
 const pluginModule = {
-  ...Plugin.define({ id: "opencode-jce", setup: setupV2 }),
+  id: "opencode-jce",
+  setup: setupV2,
   // Temporary V1 compatibility. Remove after OpenCode 1 support window closes.
   server: (input: Parameters<LegacyPlugin>[0]) => buildHooks(input),
-};
+} satisfies V2ServerPlugin & { server: LegacyPlugin };
 
 export default pluginModule;

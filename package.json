@@ -1,6 +1,6 @@
 {
   "name": "opencode-jce",
-  "version": "3.10.1",
+  "version": "3.10.2",
   "type": "module",
   "exports": {
     ".": "./src/plugin/index.ts",
@@ -21,14 +21,13 @@
     "@modelcontextprotocol/sdk": "1.32.1",
     "@opencode-ai/plugin": "^1.14.48",
     "@opencode-ai/sdk": "^1.14.48",
-    "@opencode/plugin": "2.5.1",
     "@opentui/core": "0.9.13",
     "@opentui/solid": "0.9.13",
     "ajv": "^8.20.0",
     "chalk": "^5.6.2",
     "commander": "^12.1.0",
     "solid-js": "1.9.17",
-    "zod": "4.4.3"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@types/bun": "latest",
@@ -36,23 +35,24 @@
   },
   "overrides": {
     "@babel/core": "^8.0.1",
-    "@hono/node-server": "^1.19.15",
+    "@hono/node-server": "^2.1.3",
     "baseline-browser-mapping": "^2.11.0",
-    "body-parser": "^2.3.0",
-    "brace-expansion": "^2.1.7",
+    "body-parser": "^2.4.0",
     "browserslist": "^4.29.3",
     "cross-spawn": "^7.1.2",
-    "fast-uri": "^3.1.8",
-    "hono": "^4.13.7",
-    "ip-address": "^10.7.2",
+    "effect": "4.1.0",
+    "fast-uri": "^3.1.9",
+    "hono": "^4.13.16",
+    "ip-address": "^10.7.4",
     "proxy-addr": "2.0.8",
-    "qs": "^6.16.0",
-    "seroval": "1.6.8",
-    "toml": "^4.2.0",
-    "@modelcontextprotocol/sdk>zod": "4.4.2"
+    "qs": "^6.16.1",
+    "seroval": "1.6.11",
+    "ws": "^8.23.0",
+    "zod": "4.6.6"
   },
   "_overridesRationale": {
     "cross-spawn": "Pin past Windows command injection advisories",
+    "effect": "Pin the V1 SDK dependency to the patched stable release",
     "fast-uri": "AJV URI resolver â€” pin past SSRF and host-confusion advisories",
     "hono": "Transitive via @opencode-ai/* â€” pin past request-handling/path traversal advisories",
     "ip-address": "Transitive proxy/socks dep â€” pin past SSRF and classification advisories",
